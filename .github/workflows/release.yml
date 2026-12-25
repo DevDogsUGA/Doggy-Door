@@ -1,0 +1,211 @@
+# Approves one commit for deployment and signs an attestation for it.
+#
+# The host pins the SHA-256 of this file. Any change needs a new hash in gate.conf
+# in sloanfinger/agents first, or the host refuses the release.
+#
+# This job has no checkout and runs no code from this repository.
+# test/release-workflow.test.ts runs the first step against stubbed API answers.
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  attestations: write
+  contents: read
+  id-token: write
+  pull-requests: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 10
+    steps:
+      - name: Check the approvals and write the subject
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          COMMIT: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          SUBJECT: ${{ runner.temp }}/release-subject.json
+        shell: python3 -I {0}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from datetime import datetime
+          from urllib.parse import quote
+
+          REPOSITORY = "DevDogsUGA/Doggy-Door"
+          SLOAN = "sloanfinger"
+          TEST_WORKFLOW = ".github/workflows/test.yml"
+          PAGE = 100
+          MAX_PAGES = 30
+
+          env = os.environ
+          commit = env["COMMIT"]
+
+
+          def fail(message):
+              print(f"Refused: {message}")
+              sys.exit(1)
+
+
+          def require(condition, message):
+              if not condition:
+                  fail(message)
+
+
+          def api(path, missing_ok=False):
+              """GET one REST path. Any error refuses the release, except an allowed HTTP 404."""
+              done = subprocess.run(
+                  ["gh", "api", "--method", "GET", "-H", "X-GitHub-Api-Version: 2022-11-28", f"repos/{REPOSITORY}/{path}"],
+                  capture_output=True, text=True, timeout=60,
+              )
+              if done.returncode != 0:
+                  status = re.search(r"HTTP (\d{3})", done.stderr)
+                  if missing_ok and status and status[1] == "404":
+                      return None
+                  fail(f"GitHub did not answer {path} ({status[0] if status else 'no HTTP status'}).")
+              return json.loads(done.stdout)
+
+
+          def commit_id(value):
+              return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+          def listing(path, key):
+              """One page of a counted list. Refuses if GitHub has more entries than it returned."""
+              answer = api(path)
+              require(answer["total_count"] <= len(answer[key]), f"{path} has more than one page.")
+              return answer[key]
+
+
+          def person(user):
+              """The lowercase login of a human account, or None for a bot or a deleted account."""
+              if not user or user.get("type") != "User":
+                  return None
+              login = (user.get("login") or "").lower()
+              # GitHub shows some deleted accounts as the user "ghost".
+              return None if login in ("", "ghost") else login
+
+
+          def permission(login):
+              answer = api(f"collaborators/{quote(login, safe='')}/permission", missing_ok=True)
+              return answer["permission"] if answer else "none"
+
+
+          def when(text):
+              return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+          def check_commit():
+              tip = api("git/ref/heads/main")["object"]["sha"]
+              require(commit_id(tip), "GitHub returned no commit for main.")
+              # "ahead" means that main contains the commit and has newer ones.
+              status = api(f"compare/{commit}...{tip}?per_page=1")["status"]
+              require(status in ("ahead", "identical"), "the commit is not on main.")
+
+              runs = listing(f"actions/workflows/test.yml/runs?head_sha={commit}&event=push&branch=main&per_page={PAGE}", "workflow_runs")
+              runs = [r for r in runs if r["path"] == TEST_WORKFLOW and r["head_sha"] == commit
+                      and r["event"] == "push" and r["head_branch"] == "main"]
+              require(runs, "the test workflow did not run for a push of this commit.")
+              newest = max(runs, key=lambda r: r["run_number"])
+              jobs = listing(f"actions/runs/{newest['id']}/jobs?filter=latest&per_page={PAGE}", "jobs")
+              tests = [j for j in jobs if j["name"] == "test"]
+              require(len(tests) == 1 and tests[0]["head_sha"] == commit and tests[0]["conclusion"] == "success",
+                      "the job test did not pass on this commit.")
+
+
+          def release_approver():
+              entries = api(f"actions/runs/{env['RUN_ID']}/approvals?per_page={PAGE}")
+              require(len(entries) < PAGE, "the run has too many approvals to check.")
+              entries = [a for a in entries if a["state"] == "approved" and any(e["name"] == "release" for e in a["environments"])]
+              require(len(entries) == 1, f"expected one approval for release, found {len(entries)}.")
+              approver = person(entries[0]["user"])
+              require(approver, "the release approver is not a person.")
+              return approver
+
+
+          def bump_pull():
+              pulls = api(f"commits/{commit}/pulls?per_page={PAGE}")
+              require(len(pulls) < PAGE, "too many pull requests name this commit.")
+              pulls = [p for p in pulls if p["merged_at"] and p["merge_commit_sha"] == commit
+                       and p["base"]["ref"] == "main" and p["base"]["repo"]["full_name"] == REPOSITORY]
+              require(len(pulls) == 1, f"expected one merged pull request for this commit, found {len(pulls)}.")
+              pull = api(f"pulls/{pulls[0]['number']}")
+              require(commit_id(pull["head"]["sha"]), "GitHub returned no head commit for the pull request.")
+              return pull
+
+
+          def pull_approvers(pull):
+              reviews = []
+              for page in range(1, MAX_PAGES + 1):
+                  batch = api(f"pulls/{pull['number']}/reviews?per_page={PAGE}&page={page}")
+                  reviews += batch
+                  if len(batch) < PAGE:
+                      break
+              else:
+                  fail("the pull request has too many reviews to check.")
+
+              latest = {}
+              decisions = [r for r in reviews if r["state"] not in ("COMMENTED", "PENDING")]
+              for review in sorted(decisions, key=lambda r: (when(r["submitted_at"]), r["id"])):
+                  login = person(review["user"])
+                  if login:
+                      latest[login] = review
+
+              return {login for login, review in latest.items()
+                      if review["state"] == "APPROVED"
+                      and review["commit_id"] == pull["head"]["sha"]
+                      and when(review["submitted_at"]) < when(pull["merged_at"])
+                      and permission(login) in ("write", "admin")}
+
+
+          require(env["REPO"] == REPOSITORY, f"this workflow releases only {REPOSITORY}.")
+          require(env["REF"] == "refs/heads/main", "the run is not on main.")
+          require(commit_id(commit), "the commit ID has the wrong form.")
+          require(re.fullmatch(r"[0-9]+", env["RUN_ID"]), "the run ID has the wrong form.")
+          require(env["ACTOR"] and env["TRIGGERING_ACTOR"], "GitHub did not name who started the run.")
+          # The approvals do not say which attempt they belong to.
+          require(env["RUN_ATTEMPT"] == "1", "this is a re-run. Start a new run instead.")
+
+          check_commit()
+          approver = release_approver()
+          # A release that Sloan approves reads this too, to show early if the token loses access to it.
+          role = permission(approver)
+          print(f"Release approver: {approver}, permission {role}")
+          require(approver == SLOAN or role in ("write", "admin"), "the release approver has no write access.")
+          pull = bump_pull()
+          print(f"Pull request: #{pull['number']}")
+
+          if approver == SLOAN:
+              print("Sloan may release alone.")
+          else:
+              starters = {env["ACTOR"].lower(), env["TRIGGERING_ACTOR"].lower()}
+              require(approver not in starters, "the release approver started this run.")
+              approvers = pull_approvers(pull)
+              if not approvers and person(pull["merged_by"]) == SLOAN:
+                  approvers = {SLOAN}
+              print(f"Pull request approvers: {', '.join(sorted(approvers)) or 'none'}")
+              require(approvers - {approver}, "nobody other than the release approver approved the pull request.")
+
+          answer = api(f"git/commits/{commit}")
+          tree = answer["tree"]["sha"]
+          require(answer["sha"] == commit and commit_id(tree), "GitHub returned another commit.")
+          subject = json.dumps({"v": 1, "repository": REPOSITORY, "commit": commit, "tree": tree}, separators=(",", ":"))
+          with open(env["SUBJECT"], "x", encoding="utf-8", newline="\n") as f:
+              f.write(subject + "\n")
+          print(subject)
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-subject.json
