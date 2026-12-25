@@ -1,0 +1,11 @@
+.env
+cred.key
+*.key
+data/
+node_modules/
+dist/
+*.log
+routes
+HANDOFF.md
+__pycache__/
+*.pyc

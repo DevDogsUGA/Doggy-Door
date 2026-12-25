@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doggy-Door Extension Settings</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 34rem; margin: 2rem auto; padding: 0 1rem; display: grid; gap: 1rem; }
+  label { display: grid; gap: 0.35rem; font-weight: 600; }
+  input[type="url"], input[type="text"] { font: inherit; padding: 0.55rem 0.7rem; border-radius: 8px; border: 1px solid #888; }
+  .check { display: flex; align-items: center; gap: 0.5rem; font-weight: 400; }
+  button { font: inherit; font-weight: 600; padding: 0.65rem 1rem; border-radius: 8px; cursor: pointer; }
+  .status { font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Doggy-Door Captive Redirect</h1>
+  <p>Redirects failed HTTPS navigations on your campus domain to your Doggy-Door portal when the VPN tunnel is disconnected.</p>
+  <form id="settings-form">
+    <label>
+      Doggy-Door portal URL
+      <input id="portalUrl" type="url" required placeholder="https://uga-gw.example.ts.net/">
+    </label>
+    <label>
+      Target VPN domain
+      <input id="targetDomain" type="text" required placeholder="uga.edu">
+    </label>
+    <label class="check">
+      <input id="enabled" type="checkbox" checked>
+      <span>Enable automatic redirect when disconnected</span>
+    </label>
+    <button type="submit">Save and Grant Portal Permission</button>
+  </form>
+  <p id="status" class="status" role="status"></p>
+</main>
+<script src="options.js"></script>
+</body>
+</html>
