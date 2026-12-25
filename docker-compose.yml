@@ -1,0 +1,66 @@
+# AnyConnect VPN -> Tailscale subnet router, with mobile autofill login UI
+# and tiered fallback (non-SAML -> automated Chrome -> remote desktop + recorder).
+#   vpn       owns the network namespace; runs src/watchdog.ts, web UI on :8080, and openconnect
+#   tailscale shares it; advertises VPN routes and serves :443 (login UI) and :8443 (remote browser)
+#   browser   shares it; Chromium with CDP on 127.0.0.1:9222 and Selkies remote desktop on :3000
+services:
+  vpn:
+    build: .
+    image: uga-vpn:local
+    container_name: uga-vpn
+    hostname: ${TS_HOSTNAME:-uga-gw}
+    init: true
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv6.conf.all.forwarding=1
+    env_file: .env
+    volumes:
+      - ./src:/app/src:ro
+      - ./package.json:/app/package.json:ro
+      - ./data:/data
+      - cred-key:/run/secrets
+    restart: unless-stopped
+
+  tailscale:
+    image: tailscale/tailscale:stable
+    container_name: uga-tailscale
+    network_mode: service:vpn
+    depends_on: [vpn]
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_HOSTNAME: ${TS_HOSTNAME:-uga-gw}
+      TS_ACCEPT_DNS: "false"
+      TS_SERVE_CONFIG: /config/serve.json
+      # Exclude the VPN server IP from advertised routes so tunnel traffic never loops.
+      TS_ROUTES: ${TS_ROUTES:-128.192.0.0/27,128.192.0.32/29,128.192.0.40/30,128.192.0.45/32,128.192.0.46/31,128.192.0.48/28,128.192.0.64/26,128.192.0.128/25,128.192.1.0/24,128.192.2.0/23,128.192.4.0/22,128.192.8.0/21,128.192.16.0/20,128.192.32.0/19,128.192.64.0/18,128.192.128.0/17}
+    volumes:
+      - ts-state:/var/lib/tailscale
+      - ./tailscale/serve.json:/config/serve.json:ro
+    restart: unless-stopped
+
+  browser:
+    image: lscr.io/linuxserver/chromium:latest
+    container_name: uga-browser
+    network_mode: service:vpn
+    depends_on: [vpn]
+    security_opt: ["seccomp:unconfined"]
+    shm_size: "1gb"
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: ${TZ:-America/New_York}
+      # DevTools stays on 127.0.0.1 inside the shared namespace (watchdog only).
+      CHROME_CLI: "--remote-debugging-port=9222 --remote-allow-origins=* --user-data-dir=/config/uga-profile"
+    volumes:
+      - browser-config:/config
+    restart: unless-stopped
+
+volumes:
+  ts-state:
+  browser-config:
+  cred-key:
