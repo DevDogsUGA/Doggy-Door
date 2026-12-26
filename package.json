@@ -4,14 +4,15 @@
   "private": true,
   "license": "BSD-3-Clause",
   "type": "module",
-  "description": "Share a Cisco AnyConnect VPN over Tailscale with a mobile autofill portal, encrypted credential reuse, captive portal redirect, and self-learning CDP fallback",
+  "description": "Share a Cisco AnyConnect VPN over Tailscale with a mobile autofill portal, passwords encrypted per device, captive portal redirect, and self-learning CDP fallback",
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "start": "node src/watchdog.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "test:browser": "node --test test/browser/flow.ts"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
