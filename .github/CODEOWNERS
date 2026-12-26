@@ -1,0 +1,6 @@
+# The last matching pattern wins.
+* @DevDogsUGA/reviewers
+# images.env picks the container images that run in production.
+/deploy/** @DevDogsUGA/devops
+/.github/** @DevDogsUGA/devops
+/.github/CODEOWNERS @DevDogsUGA/admins
