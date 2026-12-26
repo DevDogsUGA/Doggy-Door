@@ -55,6 +55,8 @@ class Gateway {
   offset = 0;
   readonly seen: Seen[] = [];
   readonly tunnels: FakeTunnel[] = [];
+  /** Every step that the browser automation reported. */
+  readonly stages: string[] = [];
   readonly uga = new FakeUga(PASSWORD);
   /** Paths whose next request does not reach its process. Chromium repeats a request after a lost connection. */
   readonly broken = new Set<string>();
@@ -107,7 +109,16 @@ class Gateway {
       now: this.now,
       loginPassword,
       startSamlSession: (options) => SamlLogin.start(options),
-      runSamlAuth: (options) => runSamlAuth({ ...options, pollIntervalMs: 100, duoWaitMs: 2_000 }),
+      runSamlAuth: (options) =>
+        runSamlAuth({
+          ...options,
+          pollIntervalMs: 100,
+          duoWaitMs: 2_000,
+          onUpdate: (update) => {
+            this.stages.push(update.stage);
+            options.onUpdate(update);
+          },
+        }),
     });
     this.#closers.push(() => this.world.stop());
     this.device = this.world.device(PHONE, "phone");
@@ -548,9 +559,13 @@ describe("the whole sign-in in Chromium", { timeout: 180_000 }, () => {
     gateway.uga.signInHost = SIGN_IN_HOST;
     gateway.uga.approves = true;
     await gateway.disconnect();
+    const reported = gateway.stages.length;
     await gateway.block();
-    await title("Connected");
-    assert.deepEqual(gateway.uga.passwords.slice(before), ["new password", "new password"]);
+    // The page can still say "Connected" from before, so wait for the password first.
+    await waitFor(() => gateway.uga.passwords.length === before + 2, "the replayed password", 10_000);
+    assert.equal(gateway.uga.passwords.at(-1), "new password");
+    assert.ok(gateway.stages.slice(reported).includes("tier2_playbook"), "the recorded steps were replayed");
+    await waitFor(async () => (await gateway.watchdog.getStatus()).connected, "the tunnel", 10_000);
   });
 
   it("tells a device whose key is gone that it was reset", async () => {
