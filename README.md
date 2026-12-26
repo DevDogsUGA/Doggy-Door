@@ -70,3 +70,7 @@ npm test
 - The sign-in portal, captive portal redirector, and remote browser publish zero host ports and are reachable only over Tailscale (`AllowFunnel: false`).
 - Recorded playbooks drop any typed input that does not match a credential placeholder and omit text or selectors containing credentials.
 - Saved credentials are encrypted at rest with AES-256-GCM and never returned by `/api/status` or written to logs.
+
+## License
+
+[BSD 3-Clause](LICENSE)
