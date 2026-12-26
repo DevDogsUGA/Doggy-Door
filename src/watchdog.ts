@@ -121,8 +121,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): WatchdogConfig
   } catch {
     throw new Error("VPN_SERVER must be an absolute URL.");
   }
+  const appTitle = textEnv(env, "APP_TITLE", "Doggy Door");
   return {
-    appTitle: textEnv(env, "APP_TITLE", "Doggy-Door"),
+    // Older .env files contain the repository name as the default title.
+    appTitle: appTitle === "Doggy-Door" ? "Doggy Door" : appTitle,
     vpnServer,
     vpnGroup: textEnv(env, "VPN_GROUP", "01 Default"),
     vpnUserDomain: textEnv(env, "VPN_USER_DOMAIN", "uga.edu"),

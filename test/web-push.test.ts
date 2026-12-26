@@ -110,7 +110,7 @@ describe("Web Push crypto", () => {
 
   it("encrypts payloads per RFC 8291 aes128gcm so a subscriber can decrypt them", () => {
     const subscriber = makeSubscriberKeypair();
-    const message = Buffer.from(JSON.stringify({ host: "athena.uga.edu", title: "Doggy-Door" }), "utf8");
+    const message = Buffer.from(JSON.stringify({ host: "athena.uga.edu", title: "Doggy Door" }), "utf8");
     const encrypted = encryptWebPushPayload(message, subscriber.p256dh, subscriber.auth);
     const decrypted = decryptAes128Gcm(encrypted, subscriber);
     assert.deepEqual(decrypted, message);
