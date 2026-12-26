@@ -42,4 +42,4 @@ Doggy Door shares one UGA VPN session with a tailnet. Four containers share the 
 
 The browser profile is still shared. Someone who uses the remote browser can change it and read what other people enter later.
 
-`test/deployment.test.ts` checks rules 1 and 3 in the container files and imports. `test/signin-protocol.test.ts` and `test/signin.test.ts` check the others. `test/browser/flow.ts` runs the whole flow in Chromium.
+`test/deployment.test.ts` checks rules 1 and 3 in the container files and imports. `test/signin-protocol.test.ts`, `test/signin.test.ts` and `test/browser-auth.test.ts` check the others. `test/browser/flow.ts` runs the whole flow in Chromium.
