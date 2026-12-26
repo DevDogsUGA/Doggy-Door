@@ -242,6 +242,42 @@ export function validatePushSubscription(input: unknown): PushSubscriptionInput 
   return { endpoint, keys: { p256dh, auth } };
 }
 
+// The endpoint comes from the browser, so the server may only contact known push services.
+const PUSH_SERVICES =
+  /^(?:web\.push\.apple\.com|fcm\.googleapis\.com|jmt17\.google\.com|updates\.push\.services\.mozilla\.com|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.notify\.windows\.com)$/;
+
+export function isKnownPushService(endpoint: string): boolean {
+  const url = new URL(endpoint);
+  return url.port === "" && url.username === "" && url.password === "" && PUSH_SERVICES.test(url.hostname);
+}
+
+/** Encrypts and sends one push. Returns the HTTP status of the push service. */
+export async function sendWebPush(
+  keys: VapidKeys,
+  subscription: PushSubscriptionInput,
+  payload: unknown,
+  fetchImpl: typeof fetch = fetch,
+  nowMs = Date.now(),
+): Promise<number> {
+  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+  const encrypted = encryptWebPushPayload(plaintext, subscription.keys.p256dh, subscription.keys.auth);
+  const response = await fetchImpl(subscription.endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: buildVapidAuthHeader(subscription.endpoint, keys, Math.floor(nowMs / 1000)),
+      "Content-Encoding": "aes128gcm",
+      "Content-Type": "application/octet-stream",
+      TTL: "60",
+      Urgency: "high",
+    },
+    body: new Uint8Array(encrypted),
+    redirect: "error",
+    signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
+  });
+  await response.body?.cancel();
+  return response.status;
+}
+
 export class WebPushManager {
   readonly #vapidKeyFile: string;
   readonly #subscriptionsPath: string;
@@ -347,35 +383,20 @@ export class WebPushManager {
     this.#lastSentByPeer.set(peerIp, now);
 
     const payload: WebPushPayload = { host };
-    const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
 
     let sent = 0;
     let removedAny = false;
     for (const sub of matching) {
       try {
-        const encrypted = encryptWebPushPayload(plaintext, sub.keys.p256dh, sub.keys.auth);
-        const authHeader = buildVapidAuthHeader(sub.endpoint, this.#keys, Math.floor(now / 1000));
-        const response = await this.#fetchImpl(sub.endpoint, {
-          method: "POST",
-          headers: {
-            Authorization: authHeader,
-            "Content-Encoding": "aes128gcm",
-            "Content-Type": "application/octet-stream",
-            TTL: "60",
-            Urgency: "high",
-          },
-          body: new Uint8Array(encrypted),
-          signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
-        });
-        await response.body?.cancel();
-        if (response.status === 404 || response.status === 410) {
+        const status = await sendWebPush(this.#keys, sub, payload, this.#fetchImpl, now);
+        if (status === 404 || status === 410) {
           this.#subscriptions = this.#subscriptions.filter((item) => item.endpoint !== sub.endpoint);
           removedAny = true;
           this.#log("web-push: removed expired subscription");
-        } else if (response.ok) {
+        } else if (status >= 200 && status < 300) {
           sent += 1;
         } else {
-          this.#log(`web-push: relay returned HTTP ${response.status}`);
+          this.#log(`web-push: relay returned HTTP ${status}`);
         }
       } catch (err: unknown) {
         const name = err instanceof Error ? err.name : "UnknownError";
