@@ -145,3 +145,7 @@ CHROME_PATH=/path/to/chrome npm run test:browser
 - The status page shows the current Duo code and MyID to every device that can open the portal.
 - Any app or web page that contacts a UGA site can start an automatic sign-in on a device that has a saved password. Deny a Duo request that you did not expect.
 - Tailscale Serve cleans an escaped path such as `/reauth/..%2fx` and sends it to the portal, or to the remote desktop on port `8443`. The browser adds the device cookie to that request. The receiver gets the encrypted copy but not the key. Someone who controls `vpn` can still send that copy to `signin` and start a sign-in with it.
+
+## License
+
+[BSD 3-Clause](LICENSE)
