@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { DEFAULT_SIGN_IN_HOSTS, IN_PAGE_SIGN_IN_CHECK, isSignInPage } from "./signin-hosts.ts";
 import type {
   AuthProgressUpdate,
   Playbook,
@@ -370,6 +371,7 @@ interface CredentialRef {
 export function sanitizeRecordedEvents(
   events: RawRecordedEvent[],
   credentials: { username: string; email: string; myid: string; password: string },
+  hosts: readonly string[],
 ): PlaybookStep[] {
   const refs = credentialRefs(credentials);
   const secrets = refs.map((entry) => entry.value).filter((value) => value !== "");
@@ -377,6 +379,7 @@ export function sanitizeRecordedEvents(
   for (const event of events) {
     const urlMatch = toUrlMatch(event.url);
     if (urlMatch === null || event.selector === "") continue;
+    if (!isSignInPage(event.url, hosts)) continue;
     if (containsSecret(event.selector, secrets)) continue;
     const fallbacks = (event.fallbacks ?? []).filter(
       (fallback) => fallback !== "" && !containsSecret(fallback, secrets),
@@ -501,6 +504,8 @@ export interface RunSamlAuthOptions {
   username: string;
   password: string;
   userDomain?: string;
+  /** The only sites that receive the username, the password or a recorded step. */
+  signInHosts?: readonly string[];
   cdpUrl?: string;
   /** The recorded steps of the person who signs in. Null records and replays nothing. */
   playbook: PlaybookFile | null;
@@ -529,6 +534,7 @@ export interface RunSamlAuthResult {
 }
 
 interface Settings {
+  hosts: readonly string[];
   cdpUrl: string;
   playbook: PlaybookFile | null;
   onUpdate: (update: AuthProgressUpdate) => void;
@@ -553,11 +559,15 @@ interface AttemptContext {
   sid: string;
   fixed: Set<string>;
   recorded: RawRecordedEvent[];
+  /** The site of each script context, as Chromium reports it. */
+  origins: Map<unknown, unknown>;
   recording: boolean;
   lastReport: string;
 }
 
 interface PageSnapshot {
+  /** The address of the page that has these fields. */
+  url: string;
   text: string;
   verificationCode: string | null;
   hasEmail: boolean;
@@ -566,6 +576,7 @@ interface PageSnapshot {
 }
 
 const EMPTY_SNAPSHOT: PageSnapshot = {
+  url: "",
   text: "",
   verificationCode: null,
   hasEmail: false,
@@ -605,6 +616,7 @@ function resolveSettings(options: RunSamlAuthOptions): Settings {
     : `${options.username}@${userDomain}`;
   const myid = options.username.split("@")[0] ?? options.username;
   return {
+    hosts: options.signInHosts ?? DEFAULT_SIGN_IN_HOSTS,
     cdpUrl: options.cdpUrl ?? DEFAULT_CDP_URL,
     playbook: options.playbook,
     onUpdate: options.onUpdate,
@@ -632,12 +644,17 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
     sid: "",
     fixed: new Set<string>(),
     recorded: [],
+    origins: new Map<unknown, unknown>(),
     recording: false,
     lastReport: "",
   };
   try {
     cdp.onEvent("Runtime.bindingCalled", (params, sessionId) => {
       onBindingCalled(ctx, params, sessionId);
+    });
+    cdp.onEvent("Runtime.executionContextCreated", (params, sessionId) => {
+      const { context } = params;
+      if (sessionId === ctx.sid && isRecord(context)) ctx.origins.set(context.id, context.origin);
     });
     const created = await cdp.call<{ targetId: string }>("Target.createTarget", {
       url: "about:blank",
@@ -663,7 +680,7 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
     }
 
     const token = await runTier3(ctx);
-    const steps = sanitizeRecordedEvents(ctx.recorded, settings.credentials);
+    const steps = sanitizeRecordedEvents(ctx.recorded, settings.credentials, settings.hosts);
     let recordedSteps = 0;
     if (steps.length > 0 && settings.playbook !== null) {
       try {
@@ -688,7 +705,7 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
 async function runTier2(ctx: AttemptContext): Promise<string | null> {
   const { settings, session } = ctx;
   const playbook = await loadPlaybook(settings.playbook);
-  const steps = playbook?.steps ?? [];
+  const steps = (playbook?.steps ?? []).filter((step) => isSignInPage(step.urlMatch, settings.hosts));
   const done = new Set<string>();
   let page = "";
   let lastProgress = Date.now();
@@ -723,6 +740,12 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
     })));
     if (pageHost(url) === ctx.serverHost && snap.text.toLowerCase().includes("validation fail")) {
       throw new RetryLoginError(`VPN server showed a validation failure at ${pageKey}`);
+    }
+    if ((snap.hasPassword || snap.hasEmail) && !isSignInPage(snap.url, settings.hosts)) {
+      const problem = `The page at ${originOf(snap.url)} asks for a sign-in, but it is not a known sign-in site.`;
+      if (settings.automatic) throw new BrowserAuthError(problem);
+      console.warn(`browser-auth: ${problem} SIGN_IN_HOSTS lists the known sites.`);
+      return null;
     }
 
     if (sent !== null && !sent.settled) {
@@ -873,7 +896,9 @@ function onBindingCalled(ctx: AttemptContext, params: Record<string, unknown>, s
   if (!ctx.recording || sessionId !== ctx.sid || params.name !== RECORD_BINDING) return;
   if (ctx.recorded.length >= MAX_RECORDED_EVENTS) return;
   const event = parseRecordedEvent(params.payload);
-  if (event !== null) ctx.recorded.push(event);
+  // Any page can call the recorder and name another site, so the site must be the caller's own.
+  if (event === null || ctx.origins.get(params.executionContextId) !== originOf(event.url)) return;
+  ctx.recorded.push(event);
 }
 
 function parseRecordedEvent(payload: unknown): RawRecordedEvent | null {
@@ -920,7 +945,7 @@ async function fillElement(
   value: string,
   submitPattern: string | null,
 ): Promise<boolean> {
-  const result = await evaluate(ctx, callPage(FILL_FN, { selectors, value, submitPattern }));
+  const result = await evaluate(ctx, callPage(FILL_FN, { hosts: ctx.settings.hosts, selectors, value, submitPattern }));
   return isOk(result);
 }
 
@@ -930,7 +955,7 @@ async function clickElement(
   text: string | null,
   pattern: string | null,
 ): Promise<boolean> {
-  const result = await evaluate(ctx, callPage(CLICK_FN, { selectors, text, pattern }));
+  const result = await evaluate(ctx, callPage(CLICK_FN, { hosts: ctx.settings.hosts, selectors, text, pattern }));
   return isOk(result);
 }
 
@@ -951,6 +976,7 @@ export function extractDuoCode(text: string, verificationCode: string | null): s
 function parseSnapshot(value: unknown): PageSnapshot {
   if (!isRecord(value)) return EMPTY_SNAPSHOT;
   return {
+    url: typeof value.url === "string" ? value.url : "",
     text: typeof value.text === "string" ? value.text : "",
     verificationCode: typeof value.verificationCode === "string" ? value.verificationCode : null,
     hasEmail: value.hasEmail === true,
@@ -1017,6 +1043,10 @@ function pageHost(url: string): string {
   } catch {
     return "";
   }
+}
+
+function originOf(url: string): string {
+  return URL.canParse(url) ? new URL(url).origin : "an unknown address";
 }
 
 function hostOf(server: string): string {
@@ -1097,6 +1127,7 @@ const SNAPSHOT_FN = `/*uga:snapshot*/ (a) => {${PAGE_HELPERS}
   const code = document.querySelector(".verification-code");
   const trust = firstVisible([a.trustSelector]) || byPattern(a.trustPattern);
   return {
+    url: location.href,
     text: document.body ? document.body.innerText.slice(0, 4000) : "",
     verificationCode: code && code.textContent ? code.textContent.trim() : null,
     hasEmail: firstVisible([a.emailSelector]) !== null,
@@ -1105,7 +1136,9 @@ const SNAPSHOT_FN = `/*uga:snapshot*/ (a) => {${PAGE_HELPERS}
   };
 }`;
 
-const FILL_FN = `/*uga:fill*/ async (a) => {${PAGE_HELPERS}
+const FILL_FN = `/*uga:fill*/ async (a) => {${IN_PAGE_SIGN_IN_CHECK}
+  if (!onSignInPage()) return { ok: false };
+${PAGE_HELPERS}
   const el = firstVisible(a.selectors);
   if (!el) return { ok: false };
   const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -1119,7 +1152,9 @@ const FILL_FN = `/*uga:fill*/ async (a) => {${PAGE_HELPERS}
   return { ok: true, clicked: submit !== null };
 }`;
 
-const CLICK_FN = `/*uga:click*/ (a) => {${PAGE_HELPERS}
+const CLICK_FN = `/*uga:click*/ (a) => {${IN_PAGE_SIGN_IN_CHECK}
+  if (!onSignInPage()) return { ok: false };
+${PAGE_HELPERS}
   let el = firstVisible(a.selectors);
   if (!el && a.text !== null) {
     el = Array.from(document.querySelectorAll(CLICKABLE)).find((c) => visible(c) && labelOf(c) === a.text) || null;

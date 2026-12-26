@@ -42,6 +42,8 @@ export interface SignInConfig {
   vpnUserDomain: string;
   allowedCidrs: readonly string[];
   cdpUrl: string;
+  /** The only sites that receive a username or a password in the browser. */
+  signInHosts: readonly string[];
   /** One file of recorded steps per Tailscale login. */
   playbookDir: string;
 }
@@ -401,6 +403,7 @@ export class SignInService {
       username,
       password,
       userDomain: this.#config.vpnUserDomain,
+      signInHosts: this.#config.signInHosts,
       cdpUrl: this.#config.cdpUrl,
       playbook: playbookFileOf(this.#config.playbookDir, job.owner),
       automatic: job.automatic,
