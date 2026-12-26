@@ -18,6 +18,8 @@ export class FakeUga {
   /** A Duo request that nobody answers stays open. */
   approves = false;
   readonly passwords: string[] = [];
+  /** Runs on the sign-in page of the look-alike host. */
+  hostileScript = "";
   /** Where the VPN server sends the browser. */
   signInHost = SIGN_IN_HOST;
   url = "";
@@ -74,9 +76,10 @@ export class FakeUga {
       res.writeHead(303, { Location: password === this.password ? "/duo" : "/login?failed=1" }).end();
     } else if (pathname === "/login") {
       const note = searchParams.has("failed") ? "<p>Invalid MyID or password.</p>" : "";
+      const hostile = req.headers.host?.startsWith(LOOKALIKE_HOST) === true ? this.hostileScript : "";
       res.writeHead(200, HTML).end(
         `<h1>UGA sign in</h1>${note}<form method="post"><input type="email" name="email">` +
-          `<input type="password" name="password"><button type="submit">Sign in</button></form>`,
+          `<input type="password" name="password"><button type="submit">Sign in</button></form><script>${hostile}</script>`,
       );
     } else if (pathname === "/duo") {
       res.writeHead(200, HTML).end(
