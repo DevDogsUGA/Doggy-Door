@@ -25,9 +25,9 @@ A saved password also belongs to the login that saved it. When the device change
 
 ### Known sign-in sites
 
-The automation enters a username or a password only on an `https` page whose host is in `SIGN_IN_HOSTS`. An entry matches itself and its subdomains, on any port. Recorded steps on other sites are neither saved nor replayed. When another site asks for a sign-in, an automatic attempt stops and names the site. A manual attempt moves to the remote browser, and the log names the site.
+The automation enters a username or a password only on an `https` page whose host is in `SIGN_IN_HOSTS`. An entry matches itself and its subdomains, on any port. Recorded steps on other sites are neither saved nor replayed. When another site asks for a sign-in, an automatic attempt stops and names the site. A manual attempt moves to the remote browser, and the log names the site. The stopped attempt counts as an ignored Duo request, so a missing site pauses automatic sign-in after two attempts.
 
-**The default, `uga.edu,duosecurity.com`, is not confirmed.** Nothing in this repository records the real sign-in addresses. Confirm the list before you rely on automatic sign-in. If you have recorded steps from an earlier version, this command prints only their hosts:
+**The default, `uga.edu,duosecurity.com`, is not confirmed.** Nothing in this repository records the real sign-in addresses. The list has no Microsoft host, so add one if UGA sends you to a Microsoft sign-in page. Confirm the list before you rely on automatic sign-in. If you have recorded steps from an earlier version, this command prints only their hosts:
 
 ```bash
 sudo grep -o '"urlMatch": "https\?://[^/"]*' data/saml_playbook.json | sort -u
