@@ -24,6 +24,14 @@ export class BrowserAuthError extends Error {
   }
 }
 
+/** The sign-in page asked for the password again after it was sent. */
+export class PasswordRejectedError extends BrowserAuthError {
+  constructor() {
+    super("UGA rejected the password.");
+    this.name = "PasswordRejectedError";
+  }
+}
+
 const DEFAULT_USER_DOMAIN = "uga.edu";
 const DEFAULT_CDP_URL = "http://127.0.0.1:9222";
 const DEFAULT_CDP_WAIT_MS = 60_000;
@@ -42,6 +50,7 @@ const PASSWORD_SELECTOR = 'input[type="password"]';
 const TRUST_SELECTOR = "#trust-browser-button";
 const TRUST_PATTERN = "yes,\\s*this is my device|trust browser";
 const SUBMIT_PATTERN = "next|sign.?in|log.?in|submit|continue|verify";
+const REJECTED_PATTERN = /\b(?:incorrect|invalid|wrong|not recognized|does(?:n't| not) match)\b/i;
 const DUO_PATTERN = /check for a duo push|enter this code|verification code|duo mobile|approve/i;
 
 export type CdpEventHandler = (params: Record<string, unknown>, sessionId?: string) => void;
@@ -477,6 +486,13 @@ export interface RunSamlAuthOptions {
   cdpUrl?: string;
   playbookPath: string;
   onUpdate: (update: AuthProgressUpdate) => void;
+  /**
+   * Nobody is watching. The attempt sends the password once, never retries, and
+   * fails instead of waiting in the remote browser. It still opens the remote
+   * browser when fallbackSignal fires, because a person asked for that.
+   */
+  automatic?: boolean;
+  onPasswordRejected?: () => void;
   fallbackSignal?: AbortSignal;
   cancelSignal?: AbortSignal;
   tier2StallMs?: number;
@@ -497,6 +513,8 @@ interface Settings {
   cdpUrl: string;
   playbookPath: string;
   onUpdate: (update: AuthProgressUpdate) => void;
+  automatic: boolean;
+  onPasswordRejected: () => void;
   fallbackSignal: AbortSignal | undefined;
   cancelSignal: AbortSignal | undefined;
   tier2StallMs: number;
@@ -545,7 +563,7 @@ export async function runSamlAuth(options: RunSamlAuthOptions): Promise<RunSamlA
     try {
       return await runAttempt(session, settings);
     } catch (err) {
-      if (!(err instanceof RetryLoginError)) throw err;
+      if (!(err instanceof RetryLoginError) || settings.automatic) throw err;
       if (retries >= MAX_VALIDATION_RETRIES) {
         throw new BrowserAuthError(
           `VPN server rejected the sign-in ${retries + 1} times: ${err.message}`,
@@ -571,6 +589,8 @@ function resolveSettings(options: RunSamlAuthOptions): Settings {
     cdpUrl: options.cdpUrl ?? DEFAULT_CDP_URL,
     playbookPath: options.playbookPath,
     onUpdate: options.onUpdate,
+    automatic: options.automatic === true,
+    onPasswordRejected: options.onPasswordRejected ?? (() => undefined),
     fallbackSignal: options.fallbackSignal,
     cancelSignal: options.cancelSignal,
     tier2StallMs: options.tier2StallMs ?? DEFAULT_TIER2_STALL_MS,
@@ -654,6 +674,8 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
   let page = "";
   let lastProgress = Date.now();
   let duoSince: number | null = null;
+  // Tells a rejected password from every other failure. See passwordRejected below.
+  let sent: SentPassword | null = null;
 
   for (;;) {
     if (settings.fallbackSignal?.aborted) return null;
@@ -684,11 +706,26 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
       throw new RetryLoginError(`VPN server showed a validation failure at ${pageKey}`);
     }
 
+    if (sent !== null && !sent.settled) {
+      if (detectDuo(snap) !== null) {
+        sent.settled = true;
+      } else if (passwordRejected(sent, pageKey, snap)) {
+        sent.settled = true;
+        settings.onPasswordRejected();
+        if (settings.automatic) throw new PasswordRejectedError();
+      } else if (!snap.hasPassword) {
+        sent.left = true;
+      }
+    }
+    const mayEnterPassword = sent === null || !settings.automatic;
+
     const pendingIndex = steps.findIndex(
       (step, index) => step.urlMatch === pageKey && !done.has(String(index)),
     );
     const pendingStep = pendingIndex >= 0 ? steps[pendingIndex] : undefined;
-    if (pendingStep !== undefined && (await applyPlaybookStep(ctx, pendingStep))) {
+    const isPassword = pendingStep?.valueRef === "$PASSWORD";
+    if (pendingStep !== undefined && (mayEnterPassword || !isPassword) && (await applyPlaybookStep(ctx, pendingStep))) {
+      if (isPassword) sent = sentPassword(pageKey, snap);
       done.add(String(pendingIndex));
       lastProgress = Date.now();
       report(ctx, {
@@ -718,8 +755,9 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
       }
     }
 
-    if (snap.hasPassword && !done.has("password")) {
+    if (snap.hasPassword && !done.has("password") && mayEnterPassword) {
       if (await fillElement(ctx, [PASSWORD_SELECTOR], settings.credentials.password, SUBMIT_PATTERN)) {
+        sent = sentPassword(pageKey, snap);
         done.add("password");
         lastProgress = Date.now();
         report(ctx, { tier: 2, stage: "tier2_automated", message: "Entering your password." });
@@ -731,7 +769,10 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
     if (duo !== null) {
       const now = Date.now();
       if (duoSince === null) duoSince = now;
-      if (now - duoSince > settings.duoWaitMs) return null;
+      if (now - duoSince > settings.duoWaitMs) {
+        if (settings.automatic) throw new BrowserAuthError("The Duo request was not approved in time.");
+        return null;
+      }
       // Duo approval time does not count against the stall timer.
       lastProgress = now;
       report(ctx, {
@@ -747,9 +788,34 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
     }
     duoSince = null;
 
-    if (Date.now() - lastProgress > settings.tier2StallMs) return null;
+    if (Date.now() - lastProgress > settings.tier2StallMs) {
+      if (settings.automatic) throw new BrowserAuthError("The sign-in page stopped responding.");
+      return null;
+    }
     report(ctx, { tier: 2, stage: "tier2_automated", message: "Waiting for the SSO sign-in page to respond." });
   }
+}
+
+interface SentPassword {
+  page: string;
+  /** The page already used words like "invalid" before the password was sent. */
+  hadRejectedText: boolean;
+  /** A later snapshot had no password field. */
+  left: boolean;
+  /** Duo appeared or the rejection was reported, so nothing more can be learned. */
+  settled: boolean;
+}
+
+function sentPassword(page: string, snap: PageSnapshot): SentPassword {
+  return { page, hadRejectedText: REJECTED_PATTERN.test(snap.text), left: false, settled: false };
+}
+
+// The page reports no reason, so this accepts only two clear signs: the same page
+// asks for the password again after it had gone, or it shows a new error next to
+// the field. Callers must treat every other failure as an unanswered Duo request.
+function passwordRejected(sent: SentPassword, page: string, snap: PageSnapshot): boolean {
+  if (page !== sent.page || !snap.hasPassword) return false;
+  return sent.left || (!sent.hadRejectedText && REJECTED_PATTERN.test(snap.text));
 }
 
 async function runTier3(ctx: AttemptContext): Promise<string> {
