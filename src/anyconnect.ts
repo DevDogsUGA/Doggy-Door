@@ -114,14 +114,16 @@ async function postXml(
   body: string,
   cookie: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<ServerReply> {
+  const timeout = AbortSignal.timeout(timeoutMs);
   const headers: Record<string, string> = cookie === "" ? { ...ANYCONNECT_HEADERS } : { ...ANYCONNECT_HEADERS, Cookie: cookie };
   try {
     const response = await fetchImpl(url, {
       method: "POST",
       headers,
       body,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
     });
     return {
       status: response.status,
@@ -289,6 +291,7 @@ export interface PasswordLoginOptions {
   server?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export interface PasswordLoginResult {
@@ -311,6 +314,7 @@ export async function loginPassword(options: PasswordLoginOptions): Promise<Pass
     configAuthXml("init", `<group-access>${escapeXml(groupAccessOf(server))}</group-access>`),
     "",
     timeoutMs,
+    options.signal,
   );
   const opaque = opaqueBlock(init.xml);
   if (!opaque) {
@@ -331,6 +335,7 @@ export async function loginPassword(options: PasswordLoginOptions): Promise<Pass
     ),
     cookieHeader(init.setCookies),
     timeoutMs,
+    options.signal,
   );
   const sessionToken = sessionTokenOf(reply);
   const tunnelGroup =
