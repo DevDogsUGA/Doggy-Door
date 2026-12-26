@@ -53,7 +53,7 @@ form.addEventListener("submit", async (event) => {
   });
 
   try {
-    const res = await fetch(parsed.origin + "/api/status", { cache: "no-store" });
+    const res = await fetch(parsed.origin + "/api/status", { cache: "no-store", credentials: "omit" });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const json = await res.json();
     setStatus("Saved. Gateway reachable (" + (json.connected ? "connected" : "disconnected") + ").");
