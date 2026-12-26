@@ -31,7 +31,9 @@ import {
   DEFAULT_CREDENTIAL_KEY_FILE,
   type StoredCredentials,
 } from "./credentials.ts";
+import { boolEnv, intEnv, textEnv } from "./env.ts";
 import { DEFAULT_HTTPS_PORTAL_PORT } from "./sni-listener.ts";
+import { parseSignInHosts } from "./signin-hosts.ts";
 import { startWebServer } from "./web.ts";
 import {
   DEFAULT_PUSH_SUBSCRIPTIONS_PATH,
@@ -60,7 +62,7 @@ export interface WatchdogConfig {
   vpnUserDomain: string;
   vpnRoutes: string;
   cdpUrl: string;
-  playbookPath: string;
+  signInHosts: readonly string[];
   credentialKeyFile: string;
   credentialsPath: string;
   vapidKeyFile: string;
@@ -92,28 +94,6 @@ const SESSION_EXPIRY_PATTERN = /Session authentication will expire at (.+)$/;
 const CONNECTED_PREFIX = "Configured as";
 const DNS_HEADER_BYTES = 12;
 
-function textEnv(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
-  const raw = env[name];
-  if (raw === undefined) return fallback;
-  const value = raw.trim();
-  return value === "" ? fallback : value;
-}
-
-function intEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
-  const raw = textEnv(env, name, "");
-  if (raw === "") return fallback;
-  if (!/^\d+$/.test(raw)) throw new Error(`${name} must be a whole number.`);
-  return Number.parseInt(raw, 10);
-}
-
-function boolEnv(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean {
-  const raw = textEnv(env, name, "").toLowerCase();
-  if (raw === "") return fallback;
-  if (["1", "true", "yes", "on"].includes(raw)) return true;
-  if (["0", "false", "no", "off"].includes(raw)) return false;
-  throw new Error(`${name} must be true or false.`);
-}
-
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): WatchdogConfig {
   const vpnServer = textEnv(env, "VPN_SERVER", DEFAULT_SERVER);
   try {
@@ -130,7 +110,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): WatchdogConfig
     vpnUserDomain: textEnv(env, "VPN_USER_DOMAIN", "uga.edu"),
     vpnRoutes: textEnv(env, "VPN_ROUTES", "128.192.0.0/16"),
     cdpUrl: textEnv(env, "CDP_URL", "http://127.0.0.1:9222"),
-    playbookPath: textEnv(env, "PLAYBOOK_PATH", "/data/saml_playbook.json"),
+    signInHosts: parseSignInHosts(textEnv(env, "SIGN_IN_HOSTS", "")),
     credentialKeyFile: textEnv(env, "CREDENTIAL_KEY_FILE", DEFAULT_CREDENTIAL_KEY_FILE),
     credentialsPath: textEnv(env, "CREDENTIALS_PATH", "/data/credentials.enc"),
     vapidKeyFile: textEnv(env, "VAPID_KEY_FILE", DEFAULT_VAPID_KEY_FILE),
@@ -323,8 +303,8 @@ export interface WatchdogDeps {
   runSamlAuth: (options: RunSamlAuthOptions) => Promise<RunSamlAuthResult>;
   createTunnel: (sessionToken: string) => TunnelHandle;
   sendKeepalive: (host: string, port: number) => Promise<void>;
-  getPlaybookSummary: (playbookPath: string) => Promise<PlaybookSummary>;
-  resetPlaybookFile: (playbookPath: string) => Promise<void>;
+  getPlaybookSummary: () => Promise<PlaybookSummary>;
+  resetPlaybookFile: () => Promise<void>;
   ensureCredentialKey: () => Promise<void>;
   loadSavedCredentials: () => Promise<StoredCredentials | null>;
   saveCredentials: (creds: { username: string; password: string; duoMode?: DuoMode }) => Promise<SavedCredentialsSummary>;
@@ -347,8 +327,9 @@ function defaultDeps(config: WatchdogConfig): WatchdogDeps {
     runSamlAuth,
     createTunnel: (sessionToken) => new OpenConnectTunnel(sessionToken, config),
     sendKeepalive: sendKeepalivePacket,
-    getPlaybookSummary,
-    resetPlaybookFile,
+    // This portal does not know who asks, and steps belong to one Tailscale login.
+    getPlaybookSummary: () => getPlaybookSummary(null),
+    resetPlaybookFile: () => resetPlaybookFile(null),
     ensureCredentialKey: () => credentials.ensureKey(),
     loadSavedCredentials: () => credentials.load(),
     saveCredentials: (creds) => credentials.save(creds),
@@ -684,8 +665,9 @@ export class Watchdog implements WebController {
       username: creds.username,
       password: creds.password,
       userDomain: this.#config.vpnUserDomain,
+      signInHosts: this.#config.signInHosts,
       cdpUrl: this.#config.cdpUrl,
-      playbookPath: this.#config.playbookPath,
+      playbook: null,
       fallbackSignal: fallbackController.signal,
       cancelSignal,
       onUpdate: (update) => this.#onAuthUpdate(update),
@@ -853,7 +835,7 @@ export class Watchdog implements WebController {
 
   async #refreshPlaybook(): Promise<void> {
     try {
-      this.#playbookSummary = await this.#deps.getPlaybookSummary(this.#config.playbookPath);
+      this.#playbookSummary = await this.#deps.getPlaybookSummary();
     } catch (err: unknown) {
       this.#deps.log(`Playbook refresh failed: ${errorMessage(err)}`);
     }
@@ -861,7 +843,7 @@ export class Watchdog implements WebController {
 
   async #resetPlaybookFile(): Promise<void> {
     try {
-      await this.#deps.resetPlaybookFile(this.#config.playbookPath);
+      await this.#deps.resetPlaybookFile();
     } catch (err: unknown) {
       this.#deps.log(`Playbook reset failed: ${errorMessage(err)}`);
     }

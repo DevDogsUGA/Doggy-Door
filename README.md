@@ -13,8 +13,10 @@ Three containers share one Docker network namespace owned by `vpn`:
 ### Three-tier sign-in flow
 
 1. Tier 1 direct non-SAML AnyConnect: attempts standard AnyConnect aggregate-auth (`DefaultWEBVPNGroup`) with a 75-second timeout for RADIUS Duo push. The portal displays the account name and exact request timestamp so you can verify the push source before tapping Approve on your phone.
-2. Tier 2 automated Chrome over CDP: when Tier 1 fails or you choose the "Enter a code" Duo method, drives Chromium over CDP to replay any learned playbook first and fall back to built-in Duo SSO heuristics with Verified Push code extraction (three to six digits).
-3. Tier 3 remote browser with recorder: when Tier 2 stalls or you switch manually, keeps the same tab open on port `8443` and injects a CDP DOM recorder. Recorded steps are sanitized into credential placeholders (`$EMAIL`, `$MYID`, `$USERNAME`, `$PASSWORD`) and written to `data/saml_playbook.json`.
+2. Tier 2 automated Chrome over CDP: when Tier 1 fails or you choose the "Enter a code" Duo method, drives Chromium over CDP with built-in Duo SSO heuristics and reads the Verified Push code (three to six digits).
+3. Tier 3 remote browser: when Tier 2 stalls or you switch manually, keeps the same tab open on port `8443`. The portal cannot tell people apart, so it no longer records or replays sign-in steps.
+
+The browser automation enters a username or a password only on `https` pages of the sites in `SIGN_IN_HOSTS` and their subdomains. On any other site it stops and leaves the remote browser to you. The default, `uga.edu,duosecurity.com`, is not confirmed. If the automation stops at a real UGA page, add the host that the log names.
 
 ### Duo methods
 
@@ -68,5 +70,4 @@ npm test
 
 - Never commit `.env`, `cred.key`, `data/`, or log files.
 - The sign-in portal, captive portal redirector, and remote browser publish zero host ports and are reachable only over Tailscale (`AllowFunnel: false`).
-- Recorded playbooks drop any typed input that does not match a credential placeholder and omit text or selectors containing credentials.
 - Saved credentials are encrypted at rest with AES-256-GCM and never returned by `/api/status` or written to logs.

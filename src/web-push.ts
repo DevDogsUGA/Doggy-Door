@@ -2,6 +2,7 @@ import {
   createCipheriv,
   createECDH,
   createPrivateKey,
+  createPublicKey,
   generateKeyPairSync,
   hkdfSync,
   randomBytes,
@@ -10,6 +11,7 @@ import {
 } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { createStateFile, readStateFile } from "./state-file.ts";
 
 export const DEFAULT_VAPID_KEY_FILE = "/run/secrets/vapid.json";
 export const DEFAULT_PUSH_SUBSCRIPTIONS_PATH = "/data/push_subscriptions.json";
@@ -85,59 +87,47 @@ export function normalizePeerIp(raw: string | undefined): string {
   return first.startsWith("::ffff:") ? first.slice(7) : first;
 }
 
-export function generateVapidKeys(subject = DEFAULT_VAPID_SUBJECT): VapidKeys {
-  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const jwk = publicKey.export({ format: "jwk" }) as { x?: string; y?: string };
-  if (typeof jwk.x !== "string" || typeof jwk.y !== "string") {
+function rawPublicKey(key: KeyObject): string {
+  const { x, y } = key.export({ format: "jwk" });
+  if (typeof x !== "string" || typeof y !== "string") {
     throw new Error("Failed to export P-256 public key coordinates.");
   }
-  const rawPub = Buffer.concat([Buffer.from([0x04]), base64UrlDecode(jwk.x), base64UrlDecode(jwk.y)]);
-  const privateKeyPem = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
-  return {
-    publicKey: base64UrlEncode(rawPub),
-    privateKeyPem,
-    subject,
-  };
+  return base64UrlEncode(Buffer.concat([Buffer.from([0x04]), base64UrlDecode(x), base64UrlDecode(y)]));
 }
 
-export async function ensureVapidKeys(
-  keyFile: string,
-  subject = DEFAULT_VAPID_SUBJECT,
-): Promise<VapidKeys> {
-  try {
-    const text = await readFile(keyFile, "utf8");
-    const parsed = JSON.parse(text) as Partial<VapidKeys>;
-    if (
-      typeof parsed.publicKey === "string" &&
-      parsed.publicKey.length > 0 &&
-      typeof parsed.privateKeyPem === "string" &&
-      parsed.privateKeyPem.includes("PRIVATE KEY")
-    ) {
-      return {
-        publicKey: parsed.publicKey,
-        privateKeyPem: parsed.privateKeyPem,
-        subject: typeof parsed.subject === "string" && parsed.subject.length > 0 ? parsed.subject : subject,
-      };
-    }
-    throw new Error("VAPID key file has an invalid format.");
-  } catch (err: unknown) {
-    if (!isErrnoCode(err, "ENOENT")) {
-      throw err instanceof Error ? err : new Error("Could not read VAPID key file.");
-    }
-  }
+export function generateVapidKeys(subject = DEFAULT_VAPID_SUBJECT): VapidKeys {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const privateKeyPem = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  return { publicKey: rawPublicKey(publicKey), privateKeyPem, subject };
+}
 
-  const keys = generateVapidKeys(subject);
-  await mkdir(dirname(keyFile), { recursive: true, mode: 0o700 });
+// Returns null instead of an error, because an error from JSON.parse quotes its input.
+function parseVapidKeys(value: unknown, subject: string): VapidKeys | null {
+  if (!isPlainObject(value)) return null;
+  const { publicKey, privateKeyPem, subject: saved } = value;
+  if (typeof publicKey !== "string" || typeof privateKeyPem !== "string") return null;
   try {
-    await writeFile(keyFile, `${JSON.stringify(keys, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-    await chmod(keyFile, 0o600);
-    return keys;
-  } catch (err: unknown) {
-    if (isErrnoCode(err, "EEXIST")) {
-      return ensureVapidKeys(keyFile, subject);
-    }
-    throw new Error("Could not create VAPID key file.");
+    if (rawPublicKey(createPublicKey(privateKeyPem)) !== publicKey) return null;
+  } catch {
+    return null;
   }
+  return { publicKey, privateKeyPem, subject: typeof saved === "string" && saved !== "" ? saved : subject };
+}
+
+/** Reads the push key, or creates it when there is none. It never replaces a file, not even a damaged one. */
+export async function ensureVapidKeys(keyFile: string, subject = DEFAULT_VAPID_SUBJECT): Promise<VapidKeys> {
+  let saved = await readStateFile(keyFile);
+  if (saved === undefined) {
+    const keys = generateVapidKeys(subject);
+    if (await createStateFile(keyFile, keys)) return keys;
+    // Another process created it first.
+    saved = await readStateFile(keyFile);
+  }
+  const keys = parseVapidKeys(saved, subject);
+  if (keys !== null) return keys;
+  throw new Error(
+    `The push key file ${keyFile} is damaged. Restore it, or delete it to get a new key. With a new key, every device must turn on alerts again.`,
+  );
 }
 
 /** Builds an RFC 8292 VAPID Authorization header using ES256 (IEEE P1363 signature). */
@@ -240,6 +230,42 @@ export function validatePushSubscription(input: unknown): PushSubscriptionInput 
     throw new Error("Push subscription auth secret is invalid.");
   }
   return { endpoint, keys: { p256dh, auth } };
+}
+
+// The endpoint comes from the browser, so the server may only contact known push services.
+const PUSH_SERVICES =
+  /^(?:web\.push\.apple\.com|fcm\.googleapis\.com|jmt17\.google\.com|updates\.push\.services\.mozilla\.com|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.notify\.windows\.com)$/;
+
+export function isKnownPushService(endpoint: string): boolean {
+  const url = new URL(endpoint);
+  return url.port === "" && url.username === "" && url.password === "" && PUSH_SERVICES.test(url.hostname);
+}
+
+/** Encrypts and sends one push. Returns the HTTP status of the push service. */
+export async function sendWebPush(
+  keys: VapidKeys,
+  subscription: PushSubscriptionInput,
+  payload: unknown,
+  fetchImpl: typeof fetch = fetch,
+  nowMs = Date.now(),
+): Promise<number> {
+  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+  const encrypted = encryptWebPushPayload(plaintext, subscription.keys.p256dh, subscription.keys.auth);
+  const response = await fetchImpl(subscription.endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: buildVapidAuthHeader(subscription.endpoint, keys, Math.floor(nowMs / 1000)),
+      "Content-Encoding": "aes128gcm",
+      "Content-Type": "application/octet-stream",
+      TTL: "60",
+      Urgency: "high",
+    },
+    body: new Uint8Array(encrypted),
+    redirect: "error",
+    signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
+  });
+  await response.body?.cancel();
+  return response.status;
 }
 
 export class WebPushManager {
@@ -347,35 +373,20 @@ export class WebPushManager {
     this.#lastSentByPeer.set(peerIp, now);
 
     const payload: WebPushPayload = { host };
-    const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
 
     let sent = 0;
     let removedAny = false;
     for (const sub of matching) {
       try {
-        const encrypted = encryptWebPushPayload(plaintext, sub.keys.p256dh, sub.keys.auth);
-        const authHeader = buildVapidAuthHeader(sub.endpoint, this.#keys, Math.floor(now / 1000));
-        const response = await this.#fetchImpl(sub.endpoint, {
-          method: "POST",
-          headers: {
-            Authorization: authHeader,
-            "Content-Encoding": "aes128gcm",
-            "Content-Type": "application/octet-stream",
-            TTL: "60",
-            Urgency: "high",
-          },
-          body: new Uint8Array(encrypted),
-          signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
-        });
-        await response.body?.cancel();
-        if (response.status === 404 || response.status === 410) {
+        const status = await sendWebPush(this.#keys, sub, payload, this.#fetchImpl, now);
+        if (status === 404 || status === 410) {
           this.#subscriptions = this.#subscriptions.filter((item) => item.endpoint !== sub.endpoint);
           removedAny = true;
           this.#log("web-push: removed expired subscription");
-        } else if (response.ok) {
+        } else if (status >= 200 && status < 300) {
           sent += 1;
         } else {
-          this.#log(`web-push: relay returned HTTP ${response.status}`);
+          this.#log(`web-push: relay returned HTTP ${status}`);
         }
       } catch (err: unknown) {
         const name = err instanceof Error ? err.name : "UnknownError";
