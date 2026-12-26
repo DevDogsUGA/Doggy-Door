@@ -191,6 +191,39 @@ describe("portal messages", () => {
     for (const name of ["devices.json", "vapid.json"]) assert.equal(await mode(`state/${name}`), 0o600);
   });
 
+  it("are answered while other peers keep their side open, and closing waits for nobody", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "doggy-socket-"));
+    const path = join(dir, "signin.sock");
+    const server = await startPortalSocket({ path, handler: () => ({ ok: true, error: null }), log: () => undefined });
+    const peers: net.Socket[] = [];
+    const connect = (line: string): Promise<string> =>
+      new Promise((resolve) => {
+        const socket = net.createConnection({ path, allowHalfOpen: true }, () => socket.write(line));
+        peers.push(socket);
+        socket.on("error", () => undefined);
+        socket.on("data", (chunk) => resolve(chunk.toString("utf8")));
+        socket.on("close", () => resolve(""));
+      });
+    try {
+      for (let count = 0; count < 40; count += 1) {
+        assert.equal(await connect('{"type":"cancel"}\n'), '{"ok":true,"error":null}\n', `connection ${count + 1}`);
+      }
+      const concat = t.mock.method(Buffer, "concat");
+      assert.notEqual(await connect(`{"type":"cancel"}\n${"x".repeat(4_000_000)}`), "");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(concat.mock.callCount(), 1, "nothing is kept after the first line");
+
+      void connect("no line yet");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const started = performance.now();
+      await server.close();
+      assert.ok(performance.now() - started < 1_000, "an open peer does not hold up the end");
+    } finally {
+      for (const socket of peers) socket.destroy();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("work again after a crash that left the old socket, but never replace another file", async () => {
     const dir = await mkdtemp(join(tmpdir(), "doggy-socket-"));
     const path = join(dir, "signin.sock");

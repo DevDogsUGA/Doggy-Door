@@ -84,6 +84,8 @@ export type PortalMessageHandler = (message: PortalMessage) => PortalReply;
 const MAX_MESSAGE_BYTES = 1024;
 const MAX_REPLY_BYTES = 16 * 1024;
 const TIMEOUT_MS = 3_000;
+/** How long a peer has to take the reply. */
+const FLUSH_MS = 1_000;
 const MAX_CONNECTIONS = 32;
 const SOCKET_MODE = 0o660;
 const HOSTNAME = /^[a-z0-9.-]{1,253}$/;
@@ -219,18 +221,22 @@ function readLine(socket: net.Socket, maxBytes: number): Promise<Buffer | null> 
     let received = Buffer.alloc(0);
     // A timer, not an idle timeout: a slow writer must not hold the connection.
     const timer = setTimeout(() => finish(null), TIMEOUT_MS);
-    const finish = (line: Buffer | null): void => {
-      clearTimeout(timer);
-      resolve(line);
-    };
-    socket.on("error", () => finish(null));
-    socket.on("close", () => finish(null));
-    socket.on("data", (chunk: Buffer) => {
+    const onData = (chunk: Buffer): void => {
       received = Buffer.concat([received, chunk]);
       const end = received.indexOf(0x0a);
       if (end > maxBytes || (end === -1 && received.length > maxBytes)) finish(null);
       else if (end !== -1) finish(received.subarray(0, end));
-    });
+    };
+    const finish = (line: Buffer | null): void => {
+      clearTimeout(timer);
+      // Keep reading, but drop everything after the first line.
+      socket.off("data", onData).resume();
+      resolve(line);
+    };
+    // This listener stays, because an error without one would stop the process.
+    socket.on("error", () => finish(null));
+    socket.once("close", () => finish(null));
+    socket.on("data", onData);
   });
 }
 
@@ -252,7 +258,10 @@ export async function startPortalSocket(options: {
   log: (message: string) => void;
 }): Promise<{ close: () => Promise<void> }> {
   await removeOldSocket(options.path);
+  const open = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    open.add(socket);
+    socket.once("close", () => open.delete(socket));
     void (async () => {
       const line = await readLine(socket, MAX_MESSAGE_BYTES);
       const message = line === null ? null : parsePortalMessage(parseLine(line));
@@ -261,7 +270,10 @@ export async function startPortalSocket(options: {
         return;
       }
       const reply = parsePortalReply(message.type, options.handler(message));
-      socket.end(`${JSON.stringify(reply)}\n`);
+      // end() alone waits for the peer to close its side too.
+      const late = setTimeout(() => socket.destroy(), FLUSH_MS);
+      socket.once("close", () => clearTimeout(late));
+      socket.end(`${JSON.stringify(reply)}\n`, () => socket.destroy());
     })().catch((err: unknown) => {
       options.log(`signin: a portal message failed (${err instanceof Error ? err.name : "unknown error"})`);
       socket.destroy();
@@ -283,7 +295,11 @@ export async function startPortalSocket(options: {
   });
   await chmod(options.path, SOCKET_MODE);
   return {
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        for (const socket of open) socket.destroy();
+      }),
   };
 }
 
