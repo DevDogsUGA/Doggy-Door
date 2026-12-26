@@ -77,6 +77,32 @@ describe("containers", () => {
   });
 });
 
+describe("commands for the operator", () => {
+  it("stops reload.sh at the first error", async () => {
+    const lines = (await read("reload.sh")).split("\n").filter((line) => line !== "" && !line.startsWith("#"));
+    assert.equal(lines[0], "set -e");
+  });
+
+  it("deletes the device file only while the sign-in process is stopped", async () => {
+    const readme = await read("README.md");
+    const block = /```bash\n([^`]*\/state\/devices\.json\n[^`]*)```/.exec(readme)?.[1];
+    assert.deepEqual(block?.trim().split("\n"), [
+      "sudo docker compose stop signin",
+      "sudo docker compose run --rm --no-deps signin rm -f /state/devices.json",
+      "sudo docker compose start signin",
+    ]);
+  });
+
+  it("checks the sign-in sites before the first start of an upgrade, and accepts absent files", async () => {
+    const upgrade = (await read("README.md")).split("\n## ").find((part) => part.startsWith("Upgrade from the shared password"));
+    assert.ok(upgrade);
+    const sites = upgrade.indexOf("Check `SIGN_IN_HOSTS`");
+    assert.ok(sites > 0 && sites < upgrade.indexOf("docker compose up"));
+    assert.match(upgrade, /`data\/saml_playbook\.json` does not exist if/);
+    assert.match(upgrade, /sudo rm -f data\/credentials\.enc data\/push_subscriptions\.json data\/saml_playbook\.json/);
+  });
+});
+
 describe("Tailscale Serve", async () => {
   const config = JSON.parse(await read("tailscale/serve.json")) as { Web: Record<string, { Handlers: ServeHandlers }> };
   const portal = config.Web["${TS_CERT_DOMAIN}:443"]!.Handlers;
