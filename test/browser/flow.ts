@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -17,9 +17,9 @@ import { connectToSignIn } from "../../src/signin-protocol.ts";
 import { loadConfig, Watchdog, type TunnelHandle } from "../../src/watchdog.ts";
 import { startWebServer } from "../../src/web.ts";
 import { startChromium, Tab, type Chromium } from "../helpers/chromium.ts";
-import { routeServe, type ServeHandlers } from "../helpers/serve.ts";
-import { HOST, PASSWORD, PHONE, USERNAME, waitFor, World, type FakeDevice, type SentPush } from "../helpers/signin.ts";
-import { FakeUga } from "../helpers/uga.ts";
+import { identifyServe, routeServe, type ServeHandlers } from "../helpers/serve.ts";
+import { HOST, OWNER, PASSWORD, PHONE, USERNAME, waitFor, World, type FakeDevice, type SentPush } from "../helpers/signin.ts";
+import { FakeUga, LOOKALIKE_HOST, SIGN_IN_HOST } from "../helpers/uga.ts";
 
 const NAME = "uga-gw.example.ts.net";
 const COOKIE = "__Secure-doggy-door";
@@ -63,6 +63,8 @@ class Gateway {
   remote!: Chromium;
   phone!: Chromium;
   device!: FakeDevice;
+  /** The Tailscale login of the phone, as Serve knows it. */
+  login: string | null = OWNER;
   origin = "";
   desktopOrigin = "";
   #dir = "";
@@ -73,9 +75,7 @@ class Gateway {
   async start(): Promise<void> {
     this.#dir = await mkdtemp(join(tmpdir(), "doggy-flow-"));
     this.#closers.push(() => rm(this.#dir, { recursive: true, force: true }));
-    await this.uga.start();
-    this.#closers.push(() => this.uga.stop());
-    this.remote = await startChromium(NAME);
+    this.remote = await startChromium(SIGN_IN_HOST, LOOKALIKE_HOST);
     this.#closers.push(() => this.remote.close());
     this.phone = await startChromium(NAME);
     this.#closers.push(() => this.phone.close());
@@ -87,6 +87,8 @@ class Gateway {
       "-addext", `subjectAltName=DNS:${NAME}`, "-keyout", key, "-out", cert,
     ], { stdio: "ignore" });
     const tls = { key: await readFile(key), cert: await readFile(cert) };
+    await this.uga.start(tls);
+    this.#closers.push(() => this.uga.stop());
     const serve = JSON.parse(await readFile(new URL("../../tailscale/serve.json", import.meta.url), "utf8")) as {
       Web: Record<string, { Handlers: ServeHandlers }>;
     };
@@ -129,7 +131,8 @@ class Gateway {
   }
 
   get env(): NodeJS.ProcessEnv {
-    return { LOGIN_PAGE_URL: `${this.origin}/`, VPN_SERVER: this.uga.url, CDP_URL: this.remote.cdpUrl };
+    const { origin, uga, remote } = this;
+    return { LOGIN_PAGE_URL: `${origin}/`, VPN_SERVER: uga.url, CDP_URL: remote.cdpUrl, SIGN_IN_HOSTS: "uga.test" };
   }
 
   async stop(): Promise<void> {
@@ -196,7 +199,7 @@ class Gateway {
       port: ports[port],
       path: route.target.slice(target.origin.length),
       method: req.method,
-      headers: { ...req.headers, "x-forwarded-for": PHONE },
+      headers: { ...identifyServe(req.headers, this.login), "x-forwarded-for": PHONE },
     });
     upstream.on("error", () => res.destroy());
     upstream.on("response", (reply) => {
@@ -404,6 +407,26 @@ describe("the whole sign-in in Chromium", { timeout: 180_000 }, () => {
     await shows(`Sign in as ${USERNAME}`);
   });
 
+  it("knows the device by the login that Serve sets, not by one that the page sends", async () => {
+    const saved = (headers: Record<string, string>): Promise<boolean> =>
+      page.run(`fetch("/reauth/device", { method: "POST", body: "{}",
+        headers: { "Content-Type": "application/json", ...${JSON.stringify(headers)} } }).then(async (r) => (await r.json()).saved)`);
+    for (const name of ["Tailscale-User-Login", "tailscale_user_login"]) assert.equal(await saved({ [name]: "other@github" }), true);
+
+    const [cookie] = await deviceCookies();
+    gateway.login = "other@github";
+    const login = { useSaved: true, duoMode: "verified_push" };
+    assert.equal((await post("/reauth/login", login)).status, 401);
+    assert.equal(await saved({ "Tailscale-User-Login": OWNER }), false);
+    assert.deepEqual(await deviceCookies(), [], "the other login loses the useless cookie");
+    gateway.login = OWNER;
+    const { name, value, path, expires } = cookie!;
+    await page.call("Network.setCookie", {
+      name, value, path, expires, domain: NAME, secure: true, httpOnly: true, sameSite: "Strict",
+    });
+    assert.equal(await saved({}), true);
+  });
+
   it("refuses an expired token", async () => {
     gateway.offset += MINUTE;
     holdPushes = true;
@@ -480,6 +503,53 @@ describe("the whole sign-in in Chromium", { timeout: 180_000 }, () => {
     await gateway.disconnect();
     await gateway.block();
     await title("Connected");
+  });
+
+  it("keeps the password from a look-alike site, and records and replays steps only on the real one", async () => {
+    await gateway.disconnect();
+    gateway.uga.signInHost = LOOKALIKE_HOST;
+    gateway.uga.approves = false;
+    const before = gateway.uga.passwords.length;
+    await gateway.block();
+    await title("Sign-in failed");
+    await shows("not a known sign-in site");
+    assert.equal(gateway.uga.passwords.length, before);
+
+    await page.run("savedDuoMode.value = 'verified_push'");
+    await click("saved-push");
+    await waitFor(async () => (await gateway.watchdog.getStatus()).attempt.tier === 3, "the remote browser", 10_000);
+    const lookalike = gateway.uga.pagesAt(LOOKALIKE_HOST);
+    const person = await Tab.attach(gateway.remote.cdp, lookalike);
+    assert.equal(await person.run("document.querySelector('[name=email]').value + document.querySelector('[name=password]').value"), "");
+    const type = `for (const [name, value] of [["email", "${USERNAME}@uga.edu"], ["password", "new password"]]) {
+      const field = document.querySelector("[name=" + name + "]");
+      field.value = value;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    }`;
+    await person.run(type);
+    await person.goto(`${gateway.uga.pagesAt(SIGN_IN_HOST)}login`);
+    await person.run(`${type} document.querySelector("button").click()`);
+    // The VPN server named the look-alike host, so the token has to come from there.
+    await waitFor(() => gateway.uga.passwords.length === before + 1, "the password that the person typed");
+    await person.goto(`${lookalike}done`);
+    await title("Connected");
+
+    const folder = join(gateway.world.dir, "state", "playbooks");
+    const [file, ...others] = await readdir(folder);
+    assert.equal(others.length, 0);
+    const text = await readFile(join(folder, file!), "utf8");
+    const { owner, steps } = JSON.parse(text) as { owner: string; steps: Array<{ urlMatch: string; action: string; valueRef?: string }> };
+    assert.equal(owner, OWNER);
+    assert.deepEqual([...new Set(steps.map((step) => step.urlMatch))], [`${gateway.uga.pagesAt(SIGN_IN_HOST)}login`]);
+    assert.deepEqual(steps.map((step) => step.valueRef ?? step.action), ["$EMAIL", "$PASSWORD", "click"]);
+    assert.equal(text.includes("new password"), false);
+
+    gateway.uga.signInHost = SIGN_IN_HOST;
+    gateway.uga.approves = true;
+    await gateway.disconnect();
+    await gateway.block();
+    await title("Connected");
+    assert.deepEqual(gateway.uga.passwords.slice(before), ["new password", "new password"]);
   });
 
   it("tells a device whose key is gone that it was reset", async () => {

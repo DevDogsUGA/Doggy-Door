@@ -1,6 +1,8 @@
 // Follows the path rules of Tailscale Serve v1.106.7, from ipn/ipnlocal/serve.go:
 // getServeHandler picks the handler and proxyHandlerForBackend joins the target path.
+// addTailscaleIdentityHeaders sets the login.
 
+import type { IncomingHttpHeaders } from "node:http";
 import { posix } from "node:path";
 
 export interface ServeHandler {
@@ -24,6 +26,33 @@ export function routeServe(handlers: ServeHandlers, rawPath: string): { handler:
   // The mount itself goes to the target without a slash at the end.
   const slash = rest === "" && prefix === "" ? "/" : "";
   return { handler, target: `${base}${rest}${slash}${query === undefined ? "" : `?${query}`}` };
+}
+
+const IDENTITY_HEADERS = [
+  "tailscale-user-login",
+  "tailscale-user-name",
+  "tailscale-user-profile-pic",
+  "tailscale-funnel-request",
+  "tailscale-headers-info",
+];
+
+/** The headers that Serve sends on. The login is null for a tagged device. */
+export function identifyServe(headers: IncomingHttpHeaders, login: string | null): IncomingHttpHeaders {
+  const kept = Object.entries(headers).filter(
+    ([name]) => !IDENTITY_HEADERS.includes(name.toLowerCase().replaceAll("_", "-")),
+  );
+  return { ...Object.fromEntries(kept), ...(login === null ? {} : { "tailscale-user-login": encodeHeader(login) }) };
+}
+
+/** Go's mime.QEncoding.Encode("utf-8", value) for a short value. */
+function encodeHeader(value: string): string {
+  if (/^[\x20-\x7e\t]*$/.test(value)) return value;
+  const bytes = Array.from(Buffer.from(value, "utf8"), (byte) => {
+    const char = String.fromCharCode(byte);
+    if (char === " ") return "_";
+    return /[!-~]/.test(char) && !"=?_".includes(char) ? char : `=${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  });
+  return `=?utf-8?q?${bytes.join("")}?=`;
 }
 
 function findMount(handlers: ServeHandlers, path: string): { mount: string; handler: ServeHandler } | null {

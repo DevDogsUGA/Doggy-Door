@@ -13,7 +13,7 @@ export interface Chromium {
   close(): Promise<void>;
 }
 
-export async function startChromium(host: string): Promise<Chromium> {
+export async function startChromium(...hosts: string[]): Promise<Chromium> {
   const path = process.env.CHROME_PATH;
   if (path === undefined) throw new Error("Set CHROME_PATH to a Chromium or Chrome binary.");
   const profile = await mkdtemp(join(tmpdir(), "doggy-chromium-"));
@@ -23,7 +23,7 @@ export async function startChromium(host: string): Promise<Chromium> {
       "--headless=new",
       "--remote-debugging-port=0",
       `--user-data-dir=${profile}`,
-      `--host-resolver-rules=MAP ${host} 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`,
+      `--host-resolver-rules=${hosts.map((host) => `MAP ${host} 127.0.0.1, `).join("")}MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`,
       "--ignore-certificate-errors",
       "--no-first-run",
       "--disable-background-networking",
@@ -73,6 +73,20 @@ export class Tab {
     await tab.call("Runtime.enable");
     if (initScript !== "") await tab.call("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
     return tab;
+  }
+
+  /** Controls a tab that is already open, like a person in the remote browser. */
+  static async attach(cdp: CdpClient, urlStart: string): Promise<Tab> {
+    const targetId = await waitFor(
+      async () => {
+        const reply = await cdp.call<{ targetInfos: Array<{ targetId: string; type: string; url: string }> }>("Target.getTargets");
+        return reply.targetInfos.find((target) => target.type === "page" && target.url.startsWith(urlStart))?.targetId;
+      },
+      `a tab at ${urlStart}`,
+      10_000,
+    );
+    const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+    return new Tab(cdp, targetId, sessionId);
   }
 
   call<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}): Promise<T> {

@@ -1,7 +1,13 @@
 // A local stand-in for the VPN server, the UGA sign-in page and the Duo page.
+// The VPN server uses http, because only Node talks to it. The pages use https.
 
 import * as http from "node:http";
+import * as https from "node:https";
 import type { AddressInfo } from "node:net";
+
+/** The browser reaches these names on this computer. The second one only looks like the first. */
+export const SIGN_IN_HOST = "sso.uga.test";
+export const LOOKALIKE_HOST = "sso.uga.test.example.com";
 
 const HTML = { "Content-Type": "text/html; charset=utf-8" };
 
@@ -12,7 +18,11 @@ export class FakeUga {
   /** A Duo request that nobody answers stays open. */
   approves = false;
   readonly passwords: string[] = [];
+  /** Where the VPN server sends the browser. */
+  signInHost = SIGN_IN_HOST;
   url = "";
+  #pagesPort = 0;
+  #pages: https.Server | null = null;
   readonly #server = http.createServer((req, res) => {
     void this.#answer(req, res);
   });
@@ -21,14 +31,27 @@ export class FakeUga {
     this.password = password;
   }
 
-  async start(): Promise<void> {
+  /** The start of the address of every page on this host. */
+  pagesAt(host: string): string {
+    return `https://${host}:${this.#pagesPort}/`;
+  }
+
+  async start(tls: https.ServerOptions): Promise<void> {
+    const pages = https.createServer(tls, (req, res) => {
+      void this.#answer(req, res);
+    });
+    this.#pages = pages;
+    await new Promise<void>((resolve) => pages.listen(0, "127.0.0.1", resolve));
+    this.#pagesPort = (pages.address() as AddressInfo).port;
     await new Promise<void>((resolve) => this.#server.listen(0, "127.0.0.1", resolve));
     this.url = `http://127.0.0.1:${(this.#server.address() as AddressInfo).port}/`;
   }
 
   async stop(): Promise<void> {
-    this.#server.closeAllConnections();
-    await new Promise((resolve) => this.#server.close(resolve));
+    for (const server of [this.#server, this.#pages]) {
+      server?.closeAllConnections();
+      await new Promise((resolve) => (server === null ? resolve(null) : server.close(resolve)));
+    }
   }
 
   async #answer(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -41,8 +64,8 @@ export class FakeUga {
       const token = /<sso-token>(.*?)<\/sso-token>/.exec(body)?.[1];
       const reply =
         token === undefined
-          ? `<config-auth type="auth-request"><opaque>x</opaque><auth><sso-v2-login>${this.url}login</sso-v2-login>` +
-            `<sso-v2-login-final>${this.url}done</sso-v2-login-final></auth></config-auth>`
+          ? `<config-auth type="auth-request"><opaque>x</opaque><auth><sso-v2-login>${this.pagesAt(this.signInHost)}login</sso-v2-login>` +
+            `<sso-v2-login-final>${this.pagesAt(this.signInHost)}done</sso-v2-login-final></auth></config-auth>`
           : `<config-auth type="complete"><session-token>SESSION@${token}</session-token></config-auth>`;
       res.writeHead(200, { "Content-Type": "text/xml" }).end(reply);
     } else if (req.method === "POST" && pathname === "/login") {

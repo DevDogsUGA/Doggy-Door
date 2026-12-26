@@ -5,7 +5,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { routeServe, type ServeHandlers } from "./helpers/serve.ts";
+import { identifyServe, routeServe, type ServeHandlers } from "./helpers/serve.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const read = (name: string): Promise<string> => readFile(join(ROOT, name), "utf8");
@@ -102,6 +102,13 @@ describe("Tailscale Serve", async () => {
       assert.equal(routeServe(browser, path)?.handler.Text, "Not found", path);
     }
     assert.equal(routeServe(browser, "/websockify")?.target, "http://127.0.0.1:3000/websockify");
+  });
+
+  it("replaces a login that the client sent, in every spelling", () => {
+    const sent = { "Tailscale-User-Login": "a", tailscale_user_login: "b", "tailscale-User_login": "c", cookie: "d" };
+    assert.deepEqual(identifyServe(sent, "casey@github"), { cookie: "d", "tailscale-user-login": "casey@github" });
+    assert.deepEqual(identifyServe(sent, null), { cookie: "d" }, "a tagged device has no login");
+    assert.equal(identifyServe({}, "ren\u00e9@example.com")["tailscale-user-login"], "=?utf-8?q?ren=C3=A9@example.com?=");
   });
 
   // README.md describes this case. The cookie holds an encrypted password and no key.
