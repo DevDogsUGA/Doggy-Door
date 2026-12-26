@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -9,6 +9,7 @@ import {
   extractDuoCode,
   getPlaybookSummary,
   loadPlaybook,
+  playbookFileOf,
   PasswordRejectedError,
   relaxCookies,
   resetPlaybook,
@@ -28,6 +29,7 @@ const TOKEN_COOKIE = "acSamlv2Token";
 const ERROR_COOKIE = "acSamlv2Error";
 const LOGIN_URL = "https://sso.example.test/login";
 const PASSWORD_URL = "https://sso.example.test/password";
+const OWNER = "casey@github";
 const DUO_URL = "https://sso.example.test/duo";
 
 const CREDS = {
@@ -323,30 +325,52 @@ describe("sanitizeRecordedEvents", () => {
 });
 
 describe("playbook persistence", () => {
-  it("saves, loads, summarizes, and resets a playbook", () =>
+  const playbook: Playbook = {
+    version: 1,
+    updatedAt: "2026-12-17T00:00:00.000Z",
+    steps: [{ urlMatch: LOGIN_URL, action: "fill", selector: "#username", valueRef: "$EMAIL" }],
+  };
+
+  it("saves, loads, summarizes, and resets the steps of one login", () =>
     withTempDir(async (dir) => {
-      const path = join(dir, "nested", "saml_playbook.json");
-      assert.equal(await loadPlaybook(path), null);
+      const mine = playbookFileOf(join(dir, "nested"), OWNER)!;
+      const other = playbookFileOf(join(dir, "nested"), "other@github")!;
+      assert.equal(await loadPlaybook(mine), null);
+      await savePlaybook(mine, playbook);
+      assert.deepEqual(await loadPlaybook(mine), playbook);
+      assert.equal((await getPlaybookSummary(mine)).stepCount, 1);
 
-      const playbook: Playbook = {
-        version: 1,
-        updatedAt: "2026-12-17T00:00:00.000Z",
-        steps: [{ urlMatch: LOGIN_URL, action: "fill", selector: "#username", valueRef: "$EMAIL" }],
-      };
-      await savePlaybook(path, playbook);
-      assert.deepEqual(await loadPlaybook(path), playbook);
+      assert.equal(await loadPlaybook(other), null);
+      assert.equal((await getPlaybookSummary(other)).exists, false);
+      await resetPlaybook(other);
+      assert.equal((await getPlaybookSummary(mine)).exists, true, "another login's reset changes nothing");
 
-      const summary = await getPlaybookSummary(path);
-      assert.equal(summary.exists, true);
-      assert.equal(summary.stepCount, 1);
-
-      await writeFile(path, "{not json", "utf8");
-      assert.equal(await loadPlaybook(path), null);
-
-      await resetPlaybook(path);
-      await resetPlaybook(path);
-      assert.equal((await getPlaybookSummary(path)).exists, false);
+      await writeFile(mine.path, "{not json", "utf8");
+      assert.equal(await loadPlaybook(mine), null);
+      await resetPlaybook(mine);
+      await resetPlaybook(mine);
+      assert.equal((await getPlaybookSummary(mine)).exists, false);
     }));
+
+  it("does not load a file that names another login or none", () =>
+    withTempDir(async (dir) => {
+      const mine = playbookFileOf(dir, OWNER)!;
+      for (const owner of ["other@github", "", null, undefined]) {
+        await writeFile(mine.path, JSON.stringify({ owner, ...playbook }));
+        assert.equal(await loadPlaybook(mine), null, String(owner));
+      }
+    }));
+
+  it("never puts a login in a file name, and has no file without a login", async () => {
+    for (const owner of ["../../etc/passwd", "a/b@github", ".."]) {
+      assert.match(playbookFileOf("/state/playbooks", owner)!.path, /^\/state\/playbooks\/[0-9a-f]{64}\.json$/);
+    }
+    assert.notEqual(playbookFileOf("/x", "A@github")!.path, playbookFileOf("/x", "a@github")!.path);
+    assert.equal(playbookFileOf("/x", null), null);
+    assert.equal(await loadPlaybook(null), null);
+    assert.equal((await getPlaybookSummary(null)).exists, false);
+    await resetPlaybook(null);
+  });
 });
 
 describe("relaxCookies", () => {
@@ -420,8 +444,8 @@ describe("extractDuoCode", () => {
 describe("runSamlAuth", () => {
   it("replays the saved playbook, reads the Duo code, and returns the Tier 2 token", () =>
     withTempDir(async (dir) => {
-      const playbookPath = join(dir, "saml_playbook.json");
-      await savePlaybook(playbookPath, {
+      const playbook = playbookFileOf(dir, OWNER)!;
+      await savePlaybook(playbook, {
         version: 1,
         updatedAt: "2026-12-17T00:00:00.000Z",
         steps: [
@@ -452,7 +476,7 @@ describe("runSamlAuth", () => {
         password: CREDS.password,
         userDomain: "example.test",
         cdpUrl: "http://unused.example.test:9222",
-        playbookPath,
+        playbook,
         onUpdate: (update) => updates.push(update),
         tier2StallMs: 5_000,
         pollIntervalMs: 1,
@@ -479,7 +503,7 @@ describe("runSamlAuth", () => {
 
   it("falls back to Tier 3, records the user's steps, and saves a placeholder-only playbook", () =>
     withTempDir(async (dir) => {
-      const playbookPath = join(dir, "data", "saml_playbook.json");
+      const playbook = playbookFileOf(join(dir, "data"), OWNER)!;
       const controller = new AbortController();
       const recorderEvents: RawRecordedEvent[] = [
         { url: `${LOGIN_URL}?state=abc123`, action: "fill", selector: "#username", fallbacks: ['input[name="username"]'], value: CREDS.email },
@@ -508,7 +532,7 @@ describe("runSamlAuth", () => {
         username: CREDS.username,
         password: CREDS.password,
         userDomain: "example.test",
-        playbookPath,
+        playbook,
         onUpdate: (update) => updates.push(update),
         fallbackSignal: controller.signal,
         tier2StallMs: 5_000,
@@ -524,7 +548,7 @@ describe("runSamlAuth", () => {
         "the recorder announces itself",
       );
 
-      const saved = await readFile(playbookPath, "utf8");
+      const saved = await readFile(playbook.path, "utf8");
       assert.ok(saved.includes("$EMAIL"));
       assert.ok(saved.includes("$PASSWORD"));
       assert.ok(!saved.includes(CREDS.password), "no raw password on disk");
@@ -546,7 +570,7 @@ describe("runSamlAuth", () => {
           startSession: async () => makeSession(),
           username: CREDS.username,
           password: CREDS.password,
-          playbookPath: join(dir, "missing.json"),
+          playbook: playbookFileOf(dir, OWNER),
           onUpdate: () => undefined,
           cancelSignal: controller.signal,
           tier2StallMs: 60_000,
@@ -557,6 +581,29 @@ describe("runSamlAuth", () => {
       );
       assert.equal(browser.tabClosed, true);
       assert.equal(browser.closed, true);
+    }));
+});
+
+describe("runSamlAuth without a Tailscale login", () => {
+  it("signs in through the remote browser without recording", () =>
+    withTempDir(async (dir) => {
+      const event: RawRecordedEvent = { url: LOGIN_URL, action: "click", selector: "#next" };
+      const browser = new FakeBrowser({ [LOGIN_URL]: {} }, LOGIN_URL, (b) => b.cookieReads >= 3, [event]);
+      const updates: AuthProgressUpdate[] = [];
+      const result = await runSamlAuth({
+        startSession: async () => makeSession(),
+        username: CREDS.username,
+        password: CREDS.password,
+        playbook: playbookFileOf(dir, null),
+        onUpdate: (update) => updates.push(update),
+        fallbackSignal: AbortSignal.abort(),
+        pollIntervalMs: 1,
+        createCdp: async () => browser,
+      });
+      assert.deepEqual([result.token, result.usedTier, result.recordedSteps], ["good-token", 3, 0]);
+      assert.equal(browser.recorderInstalled, false);
+      assert.equal(updates.some((update) => update.recording === true), false);
+      assert.deepEqual(await readdir(dir), []);
     }));
 });
 
@@ -580,7 +627,7 @@ describe("runSamlAuth without a person watching", () => {
         },
         username: CREDS.username,
         password: CREDS.password,
-        playbookPath: join(dir, "missing.json"),
+        playbook: playbookFileOf(dir, OWNER),
         automatic: true,
         onPasswordRejected: () => (seen.rejected += 1),
         onUpdate: (update) => seen.stages.push(update.stage),

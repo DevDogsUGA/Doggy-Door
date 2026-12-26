@@ -22,8 +22,17 @@ export interface SavedLogin {
   duoMode: DuoMode;
 }
 
+/** Who sends a request, as Tailscale Serve reports it. */
+export interface Peer {
+  readonly ip: string;
+  /** The Tailscale login. Null for a tagged device, because Serve sends none. */
+  readonly owner: string | null;
+}
+
 export interface Device {
   readonly id: string;
+  /** The Tailscale login that made this record. No other login can use its cookie. */
+  readonly owner: string | null;
   readonly key: Buffer;
   /** True only after UGA accepted the password in this device's cookie. */
   readonly saved: boolean;
@@ -89,11 +98,13 @@ function parseDevice(value: unknown): Device | null {
   const raw = value as Record<string, unknown>;
   if (typeof raw.id !== "string" || !/^[\w-]{22}$/.test(raw.id)) return null;
   if (typeof raw.key !== "string" || typeof raw.peerIp !== "string" || typeof raw.seenAt !== "number") return null;
+  if (raw.owner !== null && typeof raw.owner !== "string") return null;
   const key = Buffer.from(raw.key, "base64");
   if (key.length !== KEY_BYTES) return null;
   try {
     const subscription = raw.subscription === null ? null : validatePushSubscription(raw.subscription);
-    return { id: raw.id, key, saved: raw.saved === true, peerIp: raw.peerIp, subscription, seenAt: raw.seenAt };
+    const { id, owner, peerIp, seenAt } = raw as unknown as Device;
+    return { id, owner, key, saved: raw.saved === true, peerIp, subscription, seenAt };
   } catch {
     return null;
   }
@@ -128,12 +139,12 @@ export class DeviceStore {
     return this.#devices.get(id) ?? null;
   }
 
-  /** Finds the device whose key opens the cookie. */
-  open(cookieHeader: string | undefined): KnownDevice | null {
+  /** Finds the device whose key opens the cookie, if the same Tailscale login made it. */
+  open(cookieHeader: string | undefined, owner: string | null): KnownDevice | null {
     for (const value of cookieValues(cookieHeader)) {
       const [, id = "", iv = "", sealed = ""] = COOKIE_VALUE.exec(value) ?? [];
       const device = this.#devices.get(id);
-      if (device === undefined) continue;
+      if (device === undefined || device.owner !== owner) continue;
       try {
         return { device, login: openCookie(device, iv, sealed) };
       } catch {
@@ -155,15 +166,16 @@ export class DeviceStore {
    */
   async issue(
     device: Device | null,
-    peerIp: string,
+    peer: Peer,
     login: SavedLogin | null,
     subscription: PushSubscriptionInput | null = device?.subscription ?? null,
   ): Promise<{ device: Device; cookie: string }> {
     const next: Device = {
       id: device?.id ?? base64UrlEncode(randomBytes(16)),
+      owner: peer.owner,
       key: randomBytes(KEY_BYTES),
       saved: false,
-      peerIp: usefulPeerIp(device?.peerIp ?? "", peerIp),
+      peerIp: usefulPeerIp(device?.peerIp ?? "", peer.ip),
       subscription,
       seenAt: this.#now(),
     };

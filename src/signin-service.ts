@@ -3,8 +3,8 @@
 
 import { randomBytes } from "node:crypto";
 import { LoginError, type PasswordLoginOptions, type PasswordLoginResult, type SamlLoginOptions } from "./anyconnect.ts";
-import { BrowserAuthError, type RunSamlAuthOptions, type RunSamlAuthResult } from "./browser-auth.ts";
-import type { Device, DeviceStore, KnownDevice, SavedLogin } from "./signin-devices.ts";
+import { BrowserAuthError, playbookFileOf, type RunSamlAuthOptions, type RunSamlAuthResult } from "./browser-auth.ts";
+import type { Device, DeviceStore, KnownDevice, Peer, SavedLogin } from "./signin-devices.ts";
 import type { SignInLimits } from "./signin-limits.ts";
 import {
   isVpnSessionToken,
@@ -42,7 +42,8 @@ export interface SignInConfig {
   vpnUserDomain: string;
   allowedCidrs: readonly string[];
   cdpUrl: string;
-  playbookPath: string;
+  /** One file of recorded steps per Tailscale login. */
+  playbookDir: string;
 }
 
 export interface SignInDeps {
@@ -74,6 +75,8 @@ interface Grant {
 
 interface Job {
   automatic: boolean;
+  /** The Tailscale login that started this attempt. */
+  owner: string | null;
   deviceId: string | null;
   host: string | null;
   openedAt: number;
@@ -219,7 +222,7 @@ export class SignInService {
   async startManual(
     input: { login: SavedLogin | null; save: boolean; duoMode: SavedLogin["duoMode"] },
     known: KnownDevice | null,
-    peerIp: string,
+    peer: Peer,
   ): Promise<ActionReply & { cookie?: string }> {
     if (this.#config.portalOrigin === null) return NOT_READY;
     if (this.#attempt.active) return BUSY;
@@ -227,13 +230,13 @@ export class SignInService {
     const login = input.login ?? saved;
     if (login === null) return { ok: false, status: 401, error: "This device has no saved password." };
 
-    const job = this.#reserve({ automatic: false, deviceId: known?.device.id ?? null, host: null, login });
+    const job = this.#reserve({ automatic: false, owner: peer.owner, deviceId: known?.device.id ?? null, host: null, login });
     job.usedSaved = input.login === null;
     login.duoMode = input.duoMode;
     let cookie: string | undefined;
     if (input.login !== null && input.save) {
       try {
-        const issued = await this.#devices.issue(known?.device ?? null, peerIp, login);
+        const issued = await this.#devices.issue(known?.device ?? null, peer, login);
         job.saveTo = issued.device;
         job.deviceId = issued.device.id;
         cookie = issued.cookie;
@@ -259,7 +262,9 @@ export class SignInService {
       return { ok: false, status: 401, error: "This device has no saved password." };
     }
 
-    const job = this.#reserve({ automatic: true, deviceId: known.device.id, host: grant.host, login: known.login });
+    // The store opened the cookie only because this request has the login of the device.
+    const { id: deviceId, owner } = known.device;
+    const job = this.#reserve({ automatic: true, owner, deviceId, host: grant.host, login: known.login });
     job.openedAt = grant.openedAt;
     try {
       await this.#limits.begin();
@@ -329,7 +334,7 @@ export class SignInService {
 
   // One attempt
 
-  #reserve(input: Pick<Job, "automatic" | "deviceId" | "host" | "login">): Job {
+  #reserve(input: Pick<Job, "automatic" | "owner" | "deviceId" | "host" | "login">): Job {
     const now = this.#deps.now();
     const job: Job = {
       ...input,
@@ -397,7 +402,7 @@ export class SignInService {
       password,
       userDomain: this.#config.vpnUserDomain,
       cdpUrl: this.#config.cdpUrl,
-      playbookPath: this.#config.playbookPath,
+      playbook: playbookFileOf(this.#config.playbookDir, job.owner),
       automatic: job.automatic,
       fallbackSignal: job.remoteBrowser.signal,
       cancelSignal,

@@ -3,13 +3,14 @@
 
 import * as http from "node:http";
 import { isIP } from "node:net";
-import { getPlaybookSummary, resetPlaybook } from "./browser-auth.ts";
-import { CLEAR_COOKIE, hasDeviceCookie, sealCookie, type DeviceStore, type SavedLogin } from "./signin-devices.ts";
+import { getPlaybookSummary, playbookFileOf, resetPlaybook } from "./browser-auth.ts";
+import { CLEAR_COOKIE, hasDeviceCookie, sealCookie, type DeviceStore, type Peer, type SavedLogin } from "./signin-devices.ts";
 import type { ActionReply, SignInService } from "./signin-service.ts";
 import { DEFAULT_DUO_MODE, isDuoMode, type PlaybookSummary } from "./types.ts";
 import { isKnownPushService, normalizePeerIp, validatePushSubscription } from "./web-push.ts";
 
 const MAX_BODY_BYTES = 16 * 1024;
+const MAX_OWNER = 512;
 const MAX_USERNAME = 128;
 const MAX_PASSWORD = 256;
 
@@ -40,7 +41,7 @@ export interface SignInHttpOptions {
   devices: DeviceStore;
   portalOrigin: string | null;
   publicKey: string;
-  playbookPath: string;
+  playbookDir: string;
   log: (message: string) => void;
 }
 
@@ -100,12 +101,19 @@ function isReply(value: Body | Reply): value is Reply {
 
 export function createSignInHttpServer(options: SignInHttpOptions): http.Server {
   const { service, devices } = options;
-  const known = (req: http.IncomingMessage) => devices.open(req.headers.cookie);
+  // Serve removes a login that the client sent. It sets none for tagged devices.
+  // It encodes a login with other characters as ASCII, so compare the text as it is.
+  const ownerOf = (req: http.IncomingMessage): string | null => {
+    const login = req.headers["tailscale-user-login"];
+    return typeof login === "string" && login !== "" && login.length <= MAX_OWNER ? login : null;
+  };
+  const known = (req: http.IncomingMessage) => devices.open(req.headers.cookie, ownerOf(req));
+  const playbookOf = (req: http.IncomingMessage) => playbookFileOf(options.playbookDir, ownerOf(req));
   // Serve replaces this header with the address of the tailnet device.
-  const peerOf = (req: http.IncomingMessage): string => {
+  const peerOf = (req: http.IncomingMessage): Peer => {
     const forwarded = req.headers["x-forwarded-for"];
-    const peer = normalizePeerIp(typeof forwarded === "string" ? forwarded : req.socket.remoteAddress);
-    return isIP(peer) === 0 ? "" : peer;
+    const ip = normalizePeerIp(typeof forwarded === "string" ? forwarded : req.socket.remoteAddress);
+    return { ip: isIP(ip) === 0 ? "" : ip, owner: ownerOf(req) };
   };
 
   const routes: Record<string, Route> = {
@@ -113,14 +121,14 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
       const found = known(req);
       let cookie: string | undefined;
       if (found === null && hasDeviceCookie(req.headers.cookie)) cookie = CLEAR_COOKIE;
-      if (found !== null) await devices.seen(found.device.id, peerOf(req));
+      if (found !== null) await devices.seen(found.device.id, peerOf(req).ip);
       const saved = found?.device.saved === true && found.login !== null;
       if (found !== null && !saved && found.login !== null && !service.isSaving(found.device.id)) {
         // UGA never accepted this password, so replace the copy with an empty one.
         cookie =
           found.device.subscription === null
             ? CLEAR_COOKIE
-            : (await devices.issue(found.device, found.device.peerIp, null)).cookie;
+            : (await devices.issue(found.device, { ip: found.device.peerIp, owner: found.device.owner }, null)).cookie;
         if (found.device.subscription === null) await devices.remove(found.device.id);
       }
       const status: DeviceStatus = {
@@ -131,7 +139,7 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
         duoMode: saved ? (found?.login?.duoMode ?? DEFAULT_DUO_MODE) : DEFAULT_DUO_MODE,
         alerts: typeof body.endpoint === "string" && found?.device.subscription?.endpoint === body.endpoint,
         reset: found === null && cookie !== undefined,
-        playbook: await getPlaybookSummary(options.playbookPath),
+        playbook: await getPlaybookSummary(playbookOf(req)),
       };
       return { status: 200, body: status, cookie };
     },
@@ -169,8 +177,8 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
     },
 
     "/reauth/subscribe": async (req, body) => {
-      const peerIp = peerOf(req);
-      if (peerIp === "") return refuse(400, "The gateway could not see this device's address.");
+      const peer = peerOf(req);
+      if (peer.ip === "") return refuse(400, "The gateway could not see this device's address.");
       let subscription;
       try {
         subscription = validatePushSubscription(body.subscription);
@@ -180,11 +188,11 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
       if (!isKnownPushService(subscription.endpoint)) return refuse(400, "This browser's push service is not supported.");
       const found = known(req);
       if (found === null) {
-        const { cookie } = await devices.issue(null, peerIp, null, subscription);
+        const { cookie } = await devices.issue(null, peer, null, subscription);
         return { ...OK, cookie };
       }
       await devices.setSubscription(found.device.id, subscription);
-      await devices.seen(found.device.id, peerIp);
+      await devices.seen(found.device.id, peer.ip);
       return OK;
     },
 
@@ -205,8 +213,8 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
       return { ...OK, cookie: CLEAR_COOKIE };
     },
 
-    "/reauth/playbook/reset": async () => {
-      await resetPlaybook(options.playbookPath);
+    "/reauth/playbook/reset": async (req) => {
+      await resetPlaybook(playbookOf(req));
       return OK;
     },
   };
