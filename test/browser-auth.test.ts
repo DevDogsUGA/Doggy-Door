@@ -71,6 +71,8 @@ interface FakePage {
   hasPassword?: boolean;
   hasTrust?: boolean;
   next?: string;
+  /** The page set Object.prototype.then. It never answers, or it answers with this value. */
+  then?: "never" | Record<string, unknown>;
 }
 
 interface FakeCookie {
@@ -111,6 +113,10 @@ class FakeBrowser implements CdpTransport {
   /** Runs after the last check in Node and before the script runs in the page. */
   beforeAction: ((args: Record<string, unknown>) => void) | null = null;
   recorderOrigin = new URL(LOGIN_URL).origin;
+  /** A method or a uga: marker whose answer comes after this promise. */
+  slow: { name: string; until: Promise<unknown> } | null = null;
+  /** What the fill and click scripts returned. */
+  readonly results: unknown[] = [];
   url: string;
   recorderInstalled = false;
   cookieReads = 0;
@@ -139,6 +145,7 @@ class FakeBrowser implements CdpTransport {
     sessionId?: string,
   ): Promise<T> {
     this.calls.push(method);
+    if (this.slow !== null && `${method} ${String(params.expression)}`.includes(this.slow.name)) await this.slow.until;
     return this.respond(method, params) as T;
   }
 
@@ -176,7 +183,7 @@ class FakeBrowser implements CdpTransport {
       case "Network.getCookies":
         return this.networkCookies();
       case "Runtime.evaluate":
-        return this.evaluate(String(params.expression));
+        return this.evaluate(String(params.expression), params.awaitPromise === true);
       default:
         return {};
     }
@@ -203,7 +210,11 @@ class FakeBrowser implements CdpTransport {
     return { cookies: this.cookies.map((c) => ({ name: c.name, value: c.value })) };
   }
 
-  private evaluate(expression: string): unknown {
+  private evaluate(expression: string, awaitPromise: boolean): unknown {
+    // Chromium looks up `then` on every result, also on a plain object, when it has to wait for a promise.
+    const then = awaitPromise ? this.pages[this.url]?.then : undefined;
+    if (then === "never") return new Promise(() => undefined);
+    if (then !== undefined) return { result: { value: then } };
     if (expression.includes("uga:recorder")) {
       this.recorderInstalled = true;
       const context = { id: 1, origin: this.recorderOrigin };
@@ -245,7 +256,7 @@ class FakeBrowser implements CdpTransport {
     return { result: {} };
   }
 
-  private async runInPage(kind: FakeAction["kind"], expression: string): Promise<unknown> {
+  private runInPage(kind: FakeAction["kind"], expression: string): unknown {
     const { protocol, hostname } = new URL(this.url);
     const seen = { value: null as string | null, clicked: false };
     class HTMLInputElement {
@@ -265,7 +276,7 @@ class FakeBrowser implements CdpTransport {
       }
     }
     const element = new HTMLInputElement();
-    const value: unknown = await runInNewContext(expression, {
+    const value: unknown = runInNewContext(expression, {
       location: { protocol, hostname },
       document: { querySelectorAll: () => [element] },
       getComputedStyle: () => ({ visibility: "visible" }),
@@ -275,6 +286,7 @@ class FakeBrowser implements CdpTransport {
       HTMLTextAreaElement: class {},
     });
     if (seen.value !== null || seen.clicked) this.actions.push({ kind, url: this.url, args: parseArgs(expression) });
+    this.results.push(value);
     const next = this.pages[this.url]?.next;
     if (seen.clicked && next !== undefined) this.url = next;
     return { result: { value } };
@@ -894,4 +906,96 @@ describe("sign-in sites", () => {
         assert.equal((await getPlaybookSummary(playbook)).stepCount, saved, origin);
       }
     }));
+});
+
+describe("a browser that does not answer", { timeout: 10_000 }, () => {
+  const PAGES: Record<string, FakePage> = {
+    [LOGIN_URL]: { hasEmail: true, next: PASSWORD_URL },
+    [PASSWORD_URL]: { hasPassword: true },
+  };
+  const never = new Promise<never>(() => undefined);
+
+  function run(options: Partial<Parameters<typeof runSamlAuth>[0]>): Promise<Error> {
+    return runSamlAuth({
+      startSession: async () => makeSession(),
+      username: CREDS.username,
+      password: CREDS.password,
+      userDomain: "example.test",
+      signInHosts: HOSTS,
+      playbook: null,
+      automatic: true,
+      onUpdate: () => undefined,
+      tier2StallMs: 60,
+      pollIntervalMs: 1,
+      ...options,
+    }).then(() => assert.fail("it signed in"), (err: unknown) => err as Error);
+  }
+
+  it("ends the attempt after the time limit of a call", async () => {
+    const socket = { send: () => undefined, close: () => undefined, onOpen: () => undefined, onMessage: () => undefined, onClose: () => undefined };
+    const error = await run({ createCdp: async () => new CdpClient(socket, 20) });
+    assert.ok(error instanceof BrowserAuthError);
+    assert.equal(error.message, "The browser did not answer Target.createTarget in time.");
+  });
+
+  it("ends the attempt at once when it is cancelled, whatever it waits for", async () => {
+    for (const name of ["Target.attachToTarget", "Page.navigate", "Storage.getCookies", "uga:snapshot", "uga:fill"]) {
+      const cancel = new AbortController();
+      const browser = new FakeBrowser(PAGES, LOGIN_URL, () => false);
+      browser.slow = { name, until: never };
+      setTimeout(() => cancel.abort(), 30);
+      const started = performance.now();
+      const error = await run({ createCdp: async () => browser, cancelSignal: cancel.signal });
+      assert.equal(error.message, "The sign-in was cancelled.", name);
+      assert.ok(performance.now() - started < 1_000, name);
+      assert.deepEqual([browser.tabClosed, browser.closed], [true, true], name);
+    }
+    for (const options of [{ startSession: () => never }, { createCdp: () => never }]) {
+      const error = await run({ createCdp: () => never, ...options, cancelSignal: AbortSignal.timeout(30) });
+      assert.equal(error.message, "The sign-in was cancelled.");
+    }
+  });
+
+  it("closes a tab or a connection that arrives after the cancellation", async () => {
+    const later = (): Promise<unknown> => new Promise((resolve) => setTimeout(resolve, 60));
+    const tab = new FakeBrowser(PAGES, LOGIN_URL, () => false);
+    tab.slow = { name: "Target.createTarget", until: later() };
+    await run({ createCdp: async () => tab, cancelSignal: AbortSignal.timeout(20) });
+    assert.deepEqual([tab.tabClosed, tab.closed], [true, true]);
+
+    const stuck = new FakeBrowser(PAGES, LOGIN_URL, () => false);
+    stuck.slow = { name: "Target.createTarget", until: never };
+    await run({ createCdp: async () => stuck, cancelSignal: AbortSignal.timeout(20) });
+    assert.deepEqual([stuck.tabClosed, stuck.closed], [false, true], "a tab that never opens holds nothing up");
+
+    const connection = new FakeBrowser(PAGES, LOGIN_URL, () => false);
+    await run({ createCdp: () => later().then(() => connection), cancelSignal: AbortSignal.timeout(20) });
+    await later();
+    assert.equal(connection.closed, true);
+  });
+
+  it("is not needed to notice a stalled page when the clock goes back", async (t) => {
+    let time = Date.now();
+    t.mock.method(Date, "now", () => (time -= 1_000));
+    const error = await run({ createCdp: async () => new FakeBrowser({}, LOGIN_URL, () => false) });
+    assert.equal(error.message, "The sign-in page stopped responding.");
+  });
+
+  it("cannot be simulated by a page that sets Object.prototype.then", async () => {
+    const evil = "https://evil.test/";
+    const faked = { url: PASSWORD_URL, hasPassword: true, hasEmail: true, ok: true };
+    for (const then of ["never", faked] as const) {
+      const other = new FakeBrowser({ [LOGIN_URL]: { hasEmail: true, next: evil }, [evil]: { hasPassword: true, then } }, LOGIN_URL, () => false);
+      assert.match((await run({ createCdp: async () => other })).message, /evil\.test asks for a sign-in/);
+      assert.deepEqual(other.actions.map((action) => action.url), [LOGIN_URL]);
+
+      const moved = new FakeBrowser({ ...PAGES, [evil]: { then } }, LOGIN_URL, () => false);
+      moved.beforeAction = (args) => {
+        if (args.value === CREDS.password) moved.url = evil;
+      };
+      assert.equal((await run({ createCdp: async () => moved })).message, "The sign-in page stopped responding.");
+      assert.deepEqual(moved.actions.map((action) => action.url), [LOGIN_URL]);
+      assert.deepEqual(moved.results, [true, false], "the scripts return primitives");
+    }
+  });
 });
