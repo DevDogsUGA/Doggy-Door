@@ -531,7 +531,8 @@ describe("the whole sign-in in Chromium", { timeout: 180_000 }, () => {
     await person.run(`${type} document.querySelector("button").click()`);
     // The VPN server named the look-alike host, so the token has to come from there.
     await waitFor(() => gateway.uga.passwords.length === before + 1, "the password that the person typed");
-    await person.goto(`${lookalike}done`);
+    // This tab closes as soon as the token appears, so do not wait for the page.
+    await person.call("Page.navigate", { url: `${lookalike}done` });
     await title("Connected");
 
     const folder = join(gateway.world.dir, "state", "playbooks");
