@@ -1,3 +1,4 @@
 #!/bin/sh
-# Reload the watchdog after editing src/*.ts (briefly restarts the tunnel).
-exec sudo docker kill -s HUP uga-vpn
+# Load edited src/*.ts files (briefly restarts the tunnel and stops a running sign-in).
+sudo docker kill -s HUP uga-vpn
+exec sudo docker restart uga-signin
