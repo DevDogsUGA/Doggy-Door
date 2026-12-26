@@ -355,6 +355,8 @@ describe("Tailscale logins", () => {
     await writeFile(path, JSON.stringify(records.map(({ owner: _, ...record }) => record)));
     await world.boot();
     assert.equal((await tagged.device()).reset, true);
+    await world.device("100.64.0.11", "laptop").subscribe();
+    assert.equal((JSON.parse(await world.readState("devices.json")) as unknown[]).length, 1, "the old record is gone");
   });
 
   it("keep an encoded login as it is", async () => {
@@ -594,5 +596,20 @@ describe("forgetting, changing and losing a password", () => {
     context.mock.timers.tick(MINUTE);
     const { attempt } = world.process.service.status;
     assert.deepEqual([attempt.active, attempt.sessionReady, attempt.error], [false, false, "The VPN tunnel did not start."]);
+  });
+});
+
+describe("sign-in sites", () => {
+  it("gives the browser the listed sites, and does not start with a bad list", async () => {
+    for (const [setting, expected] of [["", ["uga.edu", "duosecurity.com"]], ["sso.uga.edu", ["sso.uga.edu"]]] as const) {
+      const world = await World.start({ SIGN_IN_HOSTS: setting });
+      try {
+        await world.device().post("/reauth/login", { username: USERNAME, password: PASSWORD, duoMode: "verified_push" });
+        assert.deepEqual((await world.saml()).options.signInHosts, expected);
+      } finally {
+        await world.stop();
+      }
+    }
+    await assert.rejects(World.start({ SIGN_IN_HOSTS: "https://uga.edu/" }), /SIGN_IN_HOSTS/);
   });
 });
