@@ -1,0 +1,99 @@
+# Submits the browser extension to the Chrome, Edge and Firefox stores.
+# extension/README.md explains the setup and each release.
+#
+# The check for main below stops mistakes. The environment extension-release is the real
+# limit: it must accept only main and must ask for an approval.
+name: extension-release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: extension-release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - name: Build the packages
+        id: package
+        shell: bash
+        run: |
+          node scripts/extension-package.ts dist/extension | tee sums.txt
+          version=$(node -p 'require("./extension/manifest.json").version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          { echo "## Version $version"; echo '```'; cat sums.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extension-packages
+          path: dist/extension/*.zip
+          if-no-files-found: error
+
+  # This job sees the store credentials. It installs nothing and takes one file from the repository.
+  publish:
+    needs: package
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: extension-release
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/extension-publish.ts
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: extension-packages
+          path: packages
+      # Each store runs even if the one before it failed.
+      - name: Chrome Web Store
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: node scripts/extension-publish.ts chrome "$VERSION" "packages/doggy-door-$VERSION-chromium.zip"
+        env:
+          CHROME_SERVICE_ACCOUNT_EMAIL: ${{ secrets.CHROME_SERVICE_ACCOUNT_EMAIL }}
+          CHROME_PRIVATE_KEY: ${{ secrets.CHROME_PRIVATE_KEY }}
+          CHROME_PUBLISHER_ID: ${{ vars.CHROME_PUBLISHER_ID }}
+          CHROME_EXTENSION_ID: ${{ vars.CHROME_EXTENSION_ID }}
+      - name: Microsoft Edge Add-ons
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: node scripts/extension-publish.ts edge "$VERSION" "packages/doggy-door-$VERSION-chromium.zip"
+        env:
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+          EDGE_PRODUCT_ID: ${{ vars.EDGE_PRODUCT_ID }}
+          EDGE_EXTENSION_ID: ${{ vars.EDGE_EXTENSION_ID }}
+      - name: Firefox Add-ons
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: node scripts/extension-publish.ts firefox "$VERSION" "packages/doggy-door-$VERSION-firefox.zip"
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
