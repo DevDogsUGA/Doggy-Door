@@ -54,7 +54,10 @@ export interface SignInDeps {
   runSamlAuth: (options: RunSamlAuthOptions) => Promise<RunSamlAuthResult>;
   /** Returns the HTTP status of the push service. */
   sendPush: (subscription: PushSubscriptionInput, payload: PushPayload) => Promise<number>;
+  /** The time of day, which can jump. */
   now: () => number;
+  /** Milliseconds on a clock that never jumps. Every time limit in memory uses it. */
+  elapsed: () => number;
   log: (message: string) => void;
 }
 
@@ -68,6 +71,7 @@ export type ActionReply = { ok: true } | Refusal;
 interface Grant {
   deviceId: string;
   step: "start" | "code";
+  /** On the clock that never jumps. */
   expiresAt: number;
   host: string | null;
   openedAt: number;
@@ -173,14 +177,20 @@ export class SignInService {
     if (this.#attempt.active || this.#justSucceeded()) return;
     const now = this.#deps.now();
     const devices = this.#devices.forPeer(peerIp).filter((device) => device.subscription !== null);
-    if (devices.length === 0 || now - (this.#pushedAt.get(peerIp) ?? -Infinity) < PUSH_COOLDOWN_MS) return;
-    this.#pushedAt.set(peerIp, now);
+    const elapsed = this.#deps.elapsed();
+    if (devices.length === 0 || elapsed - (this.#pushedAt.get(peerIp) ?? -Infinity) < PUSH_COOLDOWN_MS) return;
+    this.#pushedAt.set(peerIp, elapsed);
 
     const { vpnUserDomain, allowedCidrs } = this.#config;
     const host = rawHost !== null && isHostInScope(rawHost, vpnUserDomain, allowedCidrs) ? rawHost : null;
     const saved = devices.find((device) => device.saved);
     if (saved !== undefined && this.#config.portalOrigin !== null && !this.#limits.blocked) {
-      await this.#pushToken(saved, "start", host, now, null);
+      // The address may have changed hands. Another login gets an alert, but never the token.
+      const others = devices.filter((device) => device.owner !== saved.owner);
+      await Promise.all([
+        this.#pushToken(saved, "start", host, now, null),
+        ...others.map((device) => this.#push(device, { host })),
+      ]);
       return;
     }
     await Promise.all(devices.map((device) => this.#push(device, { host })));
@@ -229,12 +239,13 @@ export class SignInService {
     if (this.#config.portalOrigin === null) return NOT_READY;
     if (this.#attempt.active) return BUSY;
     const saved = known?.device.saved === true ? known.login : null;
-    const login = input.login ?? saved;
-    if (login === null) return { ok: false, status: 401, error: "This device has no saved password." };
+    const source = input.login ?? saved;
+    if (source === null) return { ok: false, status: 401, error: "This device has no saved password." };
+    // A copy, because the caller compares its own login with the new Duo method.
+    const login: SavedLogin = { ...source, duoMode: input.duoMode };
 
     const job = this.#reserve({ automatic: false, owner: peer.owner, deviceId: known?.device.id ?? null, host: null, login });
     job.usedSaved = input.login === null;
-    login.duoMode = input.duoMode;
     let cookie: string | undefined;
     if (input.login !== null && input.save) {
       try {
@@ -310,7 +321,7 @@ export class SignInService {
   // One-time tokens
 
   #issueToken(device: Device, step: Grant["step"], job: Job | null, host: string | null, openedAt: number): string {
-    const now = this.#deps.now();
+    const now = this.#deps.elapsed();
     for (const [token, grant] of this.#grants) {
       if (grant.expiresAt <= now || (grant.deviceId === device.id && grant.step === step)) this.#grants.delete(token);
     }
@@ -322,7 +333,7 @@ export class SignInService {
   #redeem(token: string, step: Grant["step"], known: KnownDevice | null): Grant | Refusal {
     const grant = this.#grants.get(token);
     if (grant === undefined || grant.step !== step) return BAD_TOKEN;
-    if (this.#deps.now() >= grant.expiresAt) {
+    if (this.#deps.elapsed() >= grant.expiresAt) {
       this.#grants.delete(token);
       return BAD_TOKEN;
     }
@@ -454,7 +465,7 @@ export class SignInService {
       this.#attempt = IDLE;
       return;
     }
-    this.#succeededAt = this.#deps.now();
+    this.#succeededAt = this.#deps.elapsed();
     this.#session = session;
     this.#sessionTimer = setTimeout(() => {
       this.#endSession("The VPN tunnel did not start.");
@@ -499,7 +510,7 @@ export class SignInService {
   }
 
   #justSucceeded(): boolean {
-    return this.#succeededAt !== null && this.#deps.now() - this.#succeededAt < AFTER_SUCCESS_MS;
+    return this.#succeededAt !== null && this.#deps.elapsed() - this.#succeededAt < AFTER_SUCCESS_MS;
   }
 
   #patch(patch: Partial<SignInAttempt>): void {

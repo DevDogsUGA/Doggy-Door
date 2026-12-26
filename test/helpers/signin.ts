@@ -141,7 +141,8 @@ export interface SentPush {
 }
 
 export class World {
-  readonly clock = { ms: 1_800_000_000_000 };
+  /** Raise ms to let time pass. Use jump() to change only the time of day. */
+  readonly clock = { ms: 1_800_000_000_000, jumped: 0 };
   readonly logs: string[] = [];
   readonly pushes: SentPush[] = [];
   readonly devices = new Map<string, FakeDevice>();
@@ -172,6 +173,7 @@ export class World {
     });
     this.process = await startSignIn(config, {
       now: () => this.clock.ms,
+      elapsed: () => this.clock.ms - this.clock.jumped,
       log: (message) => this.logs.push(message),
       fetchImpl: ((url: string, init: RequestInit) => this.#receivePush(url, init)) as typeof fetch,
       loginPassword: async () => {
@@ -184,6 +186,11 @@ export class World {
       ...this.overrides,
     });
     this.ask = connectToSignIn(config.socketPath);
+  }
+
+  jump(ms: number): void {
+    this.clock.ms += ms;
+    this.clock.jumped += ms;
   }
 
   async restart(env: NodeJS.ProcessEnv = {}): Promise<void> {

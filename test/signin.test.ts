@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { inspect } from "node:util";
 import { LoginError } from "../src/anyconnect.ts";
 import { BrowserAuthError, PasswordRejectedError, savePlaybook } from "../src/browser-auth.ts";
 import { portalOriginOf } from "../src/signin-http.ts";
 import type { SignInDeps } from "../src/signin-service.ts";
+import { createStateFile } from "../src/state-file.ts";
+import { ensureVapidKeys, generateVapidKeys } from "../src/web-push.ts";
 import { HOST, ORIGIN, OWNER, PASSWORD, PHONE, SESSION_TOKEN, USERNAME, waitFor, World, type FakeDevice } from "./helpers/signin.ts";
 
 const MINUTE = 60_000;
@@ -99,6 +102,36 @@ describe("browser requests", () => {
   });
 });
 
+describe("untrusted fields in a browser request", () => {
+  const paths = ["device", "login", "start", "code", "subscribe", "unsubscribe", "forget", "playbook/reset"];
+
+  it("never become the reply", async () => {
+    const world = await start();
+    const phone = world.device();
+    for (const status of [201, 999_999]) {
+      const forged = { ok: true, status, reply: { status }, body: { spoofed: true }, cookie: "evil=1; Path=/" };
+      for (const path of paths) {
+        const answer = await phone.post(`/reauth/${path}`, forged);
+        assert.ok([200, 400].includes(answer.status), `${path}: ${answer.status}`);
+        assert.equal("spoofed" in answer.body, false, path);
+        assert.doesNotMatch(answer.setCookie ?? "", /evil/, path);
+      }
+    }
+  });
+
+  it("do not include a login that is too long, which must not count as a tagged device", async () => {
+    const world = await start();
+    const phone = world.device();
+    phone.owner = "a".repeat(512);
+    await phone.setUp();
+    assert.equal(world.attempts[0]!.options.playbook?.owner, phone.owner);
+    phone.owner += "a";
+    for (const path of paths) assert.equal((await phone.post(`/reauth/${path}`)).status, 403, path);
+    assert.equal((await phone.subscribe()).status, 403);
+    assert.equal((JSON.parse(await world.readState("devices.json")) as unknown[]).length, 1);
+  });
+});
+
 describe("saving a password", () => {
   it("gives the device a private cookie and keeps only the key", async () => {
     const world = await start();
@@ -154,6 +187,21 @@ describe("saving a password", () => {
     assert.equal((await phone.device()).saved, false);
     assert.notEqual(phone.cookie, cookie, "the copy of the wrong password is replaced");
     assert.equal((await phone.device()).alerts, true, "alerts stay on");
+  });
+
+  it("remembers another Duo method for the saved password", async () => {
+    const world = await start();
+    const phone = await world.device().setUp();
+    assert.equal((await phone.device()).duoMode, "verified_push");
+    for (const [duoMode, changed] of [["push", true], ["push", false], ["verified_push", true]] as const) {
+      const answer = await phone.post("/reauth/login", { useSaved: true, duoMode });
+      assert.equal(answer.status, 202);
+      assert.equal(answer.setCookie !== null, changed, `a new cookie for ${duoMode}`);
+      (await world.saml()).approve();
+      await waitFor(async () => (await world.ask({ type: "session" })).session, "the session");
+      const status = await phone.device();
+      assert.deepEqual([status.saved, status.username, status.duoMode], [true, USERNAME, duoMode]);
+    }
   });
 
   it("uses the direct sign-in for a plain push and falls back to the browser", async () => {
@@ -263,6 +311,23 @@ describe("automatic sign-in", () => {
     assert.equal(world.pushes.length, 2, "nothing for a stranger or within 20 seconds");
   });
 
+  it("alerts another login on the same address, but gives it no token", async () => {
+    const world = await start();
+    const phone = await world.device().setUp();
+    const tablet = world.device(PHONE, "tablet");
+    await tablet.subscribe();
+    const others = [world.device(PHONE, "guest"), world.device(PHONE, "tagged")];
+    others[0]!.owner = "other@github";
+    others[1]!.owner = null;
+    for (const device of others) await device.subscribe();
+    await world.intercept();
+    await waitFor(() => world.pushes.length === 3, "three pushes");
+    const sent = (device: FakeDevice) => world.pushes.filter((push) => push.device === device).map((push) => push.payload);
+    assert.equal(sent(phone)[0]?.step, "start");
+    for (const device of others) assert.deepEqual(sent(device), [{ host: HOST }]);
+    assert.deepEqual(sent(tablet), [], "the same login gets one alert");
+  });
+
   it("runs one sign-in at a time for the whole gateway", async () => {
     const world = await start();
     const phone = await world.device().setUp();
@@ -366,6 +431,181 @@ describe("Tailscale logins", () => {
     await phone.setUp();
     assert.equal(world.attempts[0]!.options.playbook?.owner, phone.owner);
     assert.ok(!world.logs.join().includes("example.com?="));
+  });
+});
+
+describe("a full store", () => {
+  type Saved = Array<{ owner: string | null; seenAt: number }>;
+  const saved = async (world: World): Promise<Saved> => JSON.parse(await world.readState("devices.json")) as Saved;
+
+  it("drops the oldest record of the login with the most", async () => {
+    const world = await start();
+    const phone = await world.device().setUp();
+    for (const owner of ["other@github", null]) {
+      for (let index = 0; index < 34; index += 1) {
+        world.clock.ms += 1_000;
+        const guest = world.device("100.64.0.20", `${owner}-${index}`);
+        guest.owner = owner;
+        assert.equal((await guest.subscribe()).status, 200);
+      }
+      // The clock went back, so the new device looks like the oldest one.
+      world.jump(-60 * MINUTE);
+      const late = world.device("100.64.0.20", `${owner}-late`);
+      late.owner = owner;
+      await late.subscribe();
+      assert.equal((await late.device()).alerts, true, "the new device stays");
+      world.jump(60 * MINUTE);
+      const records = await saved(world);
+      assert.equal(records.length, 32);
+      assert.equal((await phone.device()).saved, true, `${owner} cannot push it out`);
+    }
+    const counts = new Map<string | null, number>();
+    for (const { owner } of await saved(world)) counts.set(owner, (counts.get(owner) ?? 0) + 1);
+    // Both reach half of the room that the first login leaves.
+    assert.deepEqual([counts.get(OWNER), counts.get("other@github"), counts.get(null)], [1, 15, 16]);
+  });
+
+  it("knows a device in daily use, and does not write the file on every visit", async () => {
+    const world = await start();
+    const phone = await world.device().setUp();
+    const file = join(world.dir, "state", "devices.json");
+    const seenAt = async (): Promise<number> => (await saved(world))[0]!.seenAt;
+    const { ino } = await stat(file);
+    const first = await seenAt();
+    world.clock.ms += 23 * 60 * MINUTE;
+    for (let visit = 0; visit < 3; visit += 1) await phone.device();
+    assert.deepEqual([(await stat(file)).ino, await seenAt()], [ino, first]);
+
+    world.clock.ms += 2 * 60 * MINUTE;
+    const { token } = (await world.intercept()).payload;
+    await phone.post("/reauth/start", { token });
+    assert.equal(await seenAt(), world.clock.ms, "an automatic sign-in counts as a visit");
+    world.jump(-48 * 60 * MINUTE);
+    await phone.device();
+    assert.equal(await seenAt(), world.clock.ms, "a time in the future is replaced");
+  });
+});
+
+describe("a clock that jumps", () => {
+  const HOUR = 60 * MINUTE;
+
+  it("does not stretch or shorten the limits in memory", async () => {
+    for (const jump of [-HOUR, HOUR]) {
+      const world = await start();
+      const phone = await world.device().setUp();
+      const old = (await world.intercept()).payload.token;
+      world.jump(jump);
+      world.clock.ms += 19_000;
+      await world.ask({ type: "intercept", peerIp: PHONE, host: HOST });
+      assert.equal(world.pushes.length, 1, "one alert in 20 seconds");
+      world.clock.ms += 5 * MINUTE - 19_000;
+      assert.equal((await phone.post("/reauth/start", { token: old })).status, 410, "a token lasts five minutes");
+
+      const { token } = (await world.intercept()).payload;
+      world.jump(jump);
+      world.clock.ms += 4 * MINUTE;
+      assert.equal((await phone.post("/reauth/start", { token })).status, 202);
+      (await world.saml()).approve();
+      await waitFor(async () => (await world.ask({ type: "session" })).session, "the session");
+      world.jump(jump);
+      world.clock.ms += MINUTE;
+      await world.ask({ type: "intercept", peerIp: PHONE, host: HOST });
+      assert.equal(world.pushes.length, 2, "quiet while the tunnel starts");
+      world.clock.ms += MINUTE;
+      assert.equal((await world.intercept()).payload.step, "start", "and not longer");
+    }
+  });
+
+  it("does not change the length of a running wait", async () => {
+    for (const jump of [-HOUR, HOUR]) {
+      const world = await start();
+      const phone = await world.device().setUp();
+      await ignore(world, phone);
+      world.clock.ms += MINUTE;
+      world.jump(jump);
+      const waitUntil = world.clock.ms + 9 * MINUTE;
+      assert.equal((await pauseOf(world)).waitUntil, waitUntil);
+      world.clock.ms += 8 * MINUTE;
+      assert.equal((await pauseOf(world)).waitUntil, waitUntil, "a read does not start it again");
+      assert.deepEqual((await world.intercept()).payload, { host: HOST });
+      world.clock.ms += MINUTE;
+      assert.equal((await pauseOf(world)).waitUntil, null);
+    }
+  });
+
+  it("limits a saved wait to 10 minutes from the restart that notices it", async () => {
+    const world = await start();
+    const phone = await world.device().setUp();
+    await ignore(world, phone);
+    world.jump(-HOUR);
+    await world.restart();
+    const waitUntil = world.clock.ms + 10 * MINUTE;
+    for (let minute = 0; minute < 10; minute += 3) {
+      assert.equal((await pauseOf(world)).waitUntil, waitUntil);
+      await world.restart();
+      world.clock.ms += 3 * MINUTE;
+    }
+    assert.equal((await pauseOf(world)).waitUntil, null);
+    assert.equal((await world.intercept()).payload.step, "start");
+  });
+
+  it("allows one extra request at most when it goes forward during a restart", async () => {
+    const world = await start();
+    const phone = await world.device().setUp();
+    await ignore(world, phone);
+    for (let day = 0; day < 3; day += 1) {
+      world.jump(24 * HOUR);
+      await world.restart();
+      world.clock.ms += MINUTE;
+      if (day === 0) await ignore(world, phone);
+      else assert.deepEqual((await world.intercept()).payload, { host: HOST });
+    }
+    assert.equal((await pauseOf(world)).reason, "ignored");
+  });
+});
+
+describe("the push key", () => {
+  it("is created in one step and never replaced", async () => {
+    const world = await start();
+    const key = await world.readState("vapid.json");
+    await world.restart();
+    assert.equal(await world.readState("vapid.json"), key);
+    assert.deepEqual((await readdir(join(world.dir, "state"))).filter((name) => name.includes("tmp")), []);
+    const path = join(world.dir, "state", "vapid.json");
+    assert.equal(await createStateFile(path, { other: true }), false);
+    assert.equal(await world.readState("vapid.json"), key);
+    // Two processes that start together must agree on one key.
+    const fresh = join(world.dir, "state", "fresh.json");
+    const keys = await Promise.all([1, 2, 3, 4].map(() => ensureVapidKeys(fresh)));
+    assert.equal(new Set(keys.map((item) => item.publicKey)).size, 1);
+  });
+
+  it("stops the process when it is damaged, with a message that holds nothing from the file", async () => {
+    const world = await start();
+    const path = join(world.dir, "state", "vapid.json");
+    const good = JSON.parse(await world.readState("vapid.json")) as { publicKey: string; privateKeyPem: string };
+    const other = generateVapidKeys();
+    const pem = good.privateKeyPem;
+    await world.process.close();
+    for (const text of [
+      "",
+      "null",
+      pem,
+      JSON.stringify(good).slice(0, 150),
+      JSON.stringify({ ...good, publicKey: other.publicKey }),
+      JSON.stringify({ ...good, privateKeyPem: `${pem.slice(0, 60)}\n-----END PRIVATE KEY-----\n` }),
+    ]) {
+      await writeFile(path, text);
+      const error = await world.boot().then(() => null, (err: unknown) => err as Error);
+      assert.ok(error !== null, `started with ${text.slice(0, 20)}`);
+      assert.equal(error.message.includes(path), true);
+      assert.match(error.message, /^The push key file \S+ is damaged\. Restore it, or delete it/);
+      assert.equal(error.cause, undefined);
+      for (const part of [pem.slice(28, 38), "BEGIN"]) assert.equal(inspect(error).includes(part), false);
+      assert.equal(await world.readState("vapid.json"), text, "the file is left as it was");
+    }
+    await writeFile(path, JSON.stringify(good));
+    await world.boot();
   });
 });
 

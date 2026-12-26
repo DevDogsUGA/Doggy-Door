@@ -32,11 +32,15 @@ function parseState(value: unknown): LimitState | null {
 export class SignInLimits {
   readonly #path: string;
   readonly #now: () => number;
+  readonly #elapsed: () => number;
   #state: LimitState = NO_LIMITS;
+  /** The end of the wait on the clock that never jumps. The file has the time of day instead. */
+  #waitEnds: number | null = null;
 
-  constructor(path: string, now: () => number = Date.now) {
+  constructor(path: string, now: () => number = Date.now, elapsed: () => number = () => performance.now()) {
     this.#path = path;
     this.#now = now;
+    this.#elapsed = elapsed;
   }
 
   async load(): Promise<void> {
@@ -45,13 +49,24 @@ export class SignInLimits {
     this.#state = saved === undefined ? NO_LIMITS : (parseState(saved) ?? { ...NO_LIMITS, reason: "ignored" });
     // The process stopped during an attempt, so nobody knows how it ended.
     // A failed write here still leaves the wait in memory.
-    if (this.#state.startedAt !== null) await this.ignored().catch(() => undefined);
+    if (this.#state.startedAt !== null) {
+      await this.ignored().catch(() => undefined);
+      return;
+    }
+    if (this.#state.waitUntil === null) return;
+    const left = this.#state.waitUntil - this.#now();
+    this.#waitEnds = this.#elapsed() + Math.min(left, WAIT_MS);
+    // The clock went back. Save the shorter wait, or the next restart would start it again.
+    if (left > WAIT_MS) await this.#save({ ...this.#state, waitUntil: this.#now() + WAIT_MS }).catch(() => undefined);
   }
 
   get pause(): SignInPause {
     const { reason, waitUntil, ignoredAt } = this.#state;
-    const waiting = waitUntil !== null && this.#now() < waitUntil;
-    return { reason, waitUntil: waiting ? waitUntil : null, ignoredAt: [...ignoredAt] };
+    const left = this.#waitEnds === null ? 0 : this.#waitEnds - this.#elapsed();
+    if (waitUntil === null || left <= 0) return { reason, waitUntil: null, ignoredAt: [...ignoredAt] };
+    // Show the saved time, unless the clock jumped since then.
+    const shown = Math.round(this.#now() + left);
+    return { reason, waitUntil: Math.abs(shown - waitUntil) < 1_000 ? waitUntil : shown, ignoredAt: [...ignoredAt] };
   }
 
   get blocked(): boolean {
@@ -61,6 +76,7 @@ export class SignInLimits {
 
   /** Call before an automatic attempt. When this throws, the attempt must not start. */
   async begin(): Promise<void> {
+    this.#waitEnds = null;
     await this.#save({ ...this.#state, waitUntil: null, startedAt: this.#now() });
   }
 
@@ -68,6 +84,7 @@ export class SignInLimits {
   async ignored(): Promise<void> {
     const ignoredAt = [...this.#state.ignoredAt, this.#state.startedAt ?? this.#now()].slice(-MAX_IGNORED);
     const reason: PauseReason | null = this.#state.reason ?? (ignoredAt.length >= MAX_IGNORED ? "ignored" : null);
+    this.#waitEnds = this.#elapsed() + WAIT_MS;
     await this.#save({ reason, ignoredAt, waitUntil: this.#now() + WAIT_MS, startedAt: null });
   }
 
@@ -77,6 +94,7 @@ export class SignInLimits {
 
   /** Any success ends the row of ignored requests. Only a person can succeed while automatic sign-in is paused. */
   async succeeded(): Promise<void> {
+    this.#waitEnds = null;
     await this.#save(NO_LIMITS);
   }
 
