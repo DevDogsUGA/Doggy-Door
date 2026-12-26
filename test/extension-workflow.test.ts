@@ -13,6 +13,15 @@ describe("extension release workflow", () => {
     for (const job of [packageJob, publishJob]) assert.match(job, /\n {4}if: github\.ref == 'refs\/heads\/main'\n/);
   });
 
+  it("runs one release at a time and never stops one half way", () => {
+    assert.match(head, /\nconcurrency:\n {2}group: extension-release\n {2}cancel-in-progress: false\n/);
+  });
+
+  it("can upload the packages again when only the first job is repeated", () => {
+    const step = blocks(packageJob).find((text) => text.includes("actions/upload-artifact@"));
+    assert.match(String(step), /\n {10}overwrite: true\n/);
+  });
+
   it("pins every action by commit ID", () => {
     const uses = WORKFLOW.match(/uses: .*/g) ?? [];
     assert.equal(uses.length, 6);
