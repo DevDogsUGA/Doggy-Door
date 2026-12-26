@@ -3,10 +3,10 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { LoginError } from "../src/anyconnect.ts";
-import { BrowserAuthError, PasswordRejectedError } from "../src/browser-auth.ts";
+import { BrowserAuthError, PasswordRejectedError, savePlaybook } from "../src/browser-auth.ts";
 import { portalOriginOf } from "../src/signin-http.ts";
 import type { SignInDeps } from "../src/signin-service.ts";
-import { HOST, ORIGIN, PASSWORD, PHONE, SESSION_TOKEN, USERNAME, waitFor, World, type FakeDevice } from "./helpers/signin.ts";
+import { HOST, ORIGIN, OWNER, PASSWORD, PHONE, SESSION_TOKEN, USERNAME, waitFor, World, type FakeDevice } from "./helpers/signin.ts";
 
 const MINUTE = 60_000;
 const worlds: World[] = [];
@@ -282,6 +282,93 @@ describe("automatic sign-in", () => {
   });
 });
 
+describe("Tailscale logins", () => {
+  const OTHER = "other@github";
+  const byHand = { username: USERNAME, password: PASSWORD, duoMode: "verified_push" };
+
+  it("see, replay and reset only their own recorded steps", async () => {
+    const world = await start();
+    const phone = world.device();
+    const guest = world.device("100.64.0.11", "guest");
+    guest.owner = OTHER;
+    const tagged = world.device("100.64.0.12", "tagged");
+    tagged.owner = null;
+
+    const attempts = [];
+    for (const device of [phone, guest, tagged]) {
+      assert.equal((await device.post("/reauth/login", byHand)).status, 202);
+      const attempt = await world.saml();
+      attempts.push(attempt);
+      attempt.fail();
+      await world.idle();
+    }
+    const [mine, theirs, none] = attempts.map((attempt) => attempt.options.playbook);
+    assert.deepEqual([mine?.owner, theirs?.owner, none], [OWNER, OTHER, null]);
+    assert.notEqual(mine!.path, theirs!.path);
+
+    const steps = [{ urlMatch: "https://sso.uga.edu/login", action: "click" as const, selector: "#next" }];
+    await savePlaybook(mine!, { version: 1, updatedAt: "2026-12-25T00:00:00.000Z", steps });
+    const seen = async (): Promise<number[]> =>
+      Promise.all([phone, guest, tagged].map(async (device) => (await device.device()).playbook.stepCount));
+    assert.deepEqual(await seen(), [1, 0, 0]);
+    for (const device of [guest, tagged]) assert.equal((await device.post("/reauth/playbook/reset")).status, 200);
+    assert.deepEqual(await seen(), [1, 0, 0]);
+    await phone.post("/reauth/playbook/reset");
+    assert.deepEqual(await seen(), [0, 0, 0]);
+  });
+
+  it("cannot use a device cookie that another login or a tagged device made", async () => {
+    const world = await start();
+    const phone = await world.device().setUp();
+    const { token } = (await world.intercept()).payload;
+    const cookie = phone.cookie;
+    for (const owner of [OTHER, OWNER.toUpperCase(), null]) {
+      phone.owner = owner;
+      phone.cookie = cookie;
+      assert.equal((await phone.post("/reauth/start", { token })).status, 401);
+      assert.equal((await phone.post("/reauth/login", { useSaved: true, duoMode: "verified_push" })).status, 401);
+      const status = await phone.device();
+      assert.deepEqual([status.saved, status.username, status.alerts, status.reset], [false, null, false, true]);
+      assert.equal(phone.cookie, null);
+    }
+    assert.equal(world.attempts.length, 1, "only the first sign-in ran");
+
+    phone.owner = OWNER;
+    phone.cookie = cookie;
+    assert.equal((await phone.post("/reauth/start", { token })).status, 202);
+    assert.equal((await world.saml()).options.playbook?.owner, OWNER, "an automatic attempt uses the login of its request");
+  });
+
+  it("are not needed to save a password, and an old record without one is dropped", async () => {
+    const world = await start();
+    const tagged = world.device();
+    tagged.owner = null;
+    await tagged.setUp();
+    await world.restart();
+    const { token } = (await world.intercept()).payload;
+    assert.equal((await tagged.post("/reauth/start", { token })).status, 202);
+    assert.equal((await world.saml()).options.playbook, null);
+
+    const path = join(world.dir, "state", "devices.json");
+    const records = JSON.parse(await world.readState("devices.json")) as Array<Record<string, unknown>>;
+    await world.process.close();
+    await writeFile(path, JSON.stringify(records.map(({ owner: _, ...record }) => record)));
+    await world.boot();
+    assert.equal((await tagged.device()).reset, true);
+    await world.device("100.64.0.11", "laptop").subscribe();
+    assert.equal((JSON.parse(await world.readState("devices.json")) as unknown[]).length, 1, "the old record is gone");
+  });
+
+  it("keep an encoded login as it is", async () => {
+    const world = await start();
+    const phone = world.device();
+    phone.owner = "=?utf-8?q?ren=C3=A9@example.com?=";
+    await phone.setUp();
+    assert.equal(world.attempts[0]!.options.playbook?.owner, phone.owner);
+    assert.ok(!world.logs.join().includes("example.com?="));
+  });
+});
+
 describe("limits on automatic sign-in", () => {
   it("wait 10 minutes after one ignored request and pause after two", async () => {
     const world = await start();
@@ -509,5 +596,20 @@ describe("forgetting, changing and losing a password", () => {
     context.mock.timers.tick(MINUTE);
     const { attempt } = world.process.service.status;
     assert.deepEqual([attempt.active, attempt.sessionReady, attempt.error], [false, false, "The VPN tunnel did not start."]);
+  });
+});
+
+describe("sign-in sites", () => {
+  it("gives the browser the listed sites, and does not start with a bad list", async () => {
+    for (const [setting, expected] of [["", ["uga.edu", "duosecurity.com"]], ["sso.uga.edu", ["sso.uga.edu"]]] as const) {
+      const world = await World.start({ SIGN_IN_HOSTS: setting });
+      try {
+        await world.device().post("/reauth/login", { username: USERNAME, password: PASSWORD, duoMode: "verified_push" });
+        assert.deepEqual((await world.saml()).options.signInHosts, expected);
+      } finally {
+        await world.stop();
+      }
+    }
+    await assert.rejects(World.start({ SIGN_IN_HOSTS: "https://uga.edu/" }), /SIGN_IN_HOSTS/);
   });
 });

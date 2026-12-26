@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { DEFAULT_SIGN_IN_HOSTS, IN_PAGE_SIGN_IN_CHECK, isSignInPage } from "./signin-hosts.ts";
 import type {
   AuthProgressUpdate,
   Playbook,
@@ -239,19 +240,37 @@ function openSocket(factory: CdpSocketFactory, url: string): Promise<CdpSocket> 
 
 const VALUE_REFS: readonly string[] = ["$EMAIL", "$MYID", "$USERNAME", "$PASSWORD"];
 
-export async function loadPlaybook(playbookPath: string): Promise<Playbook | null> {
+/** Where one Tailscale login keeps its recorded steps. */
+export interface PlaybookFile {
+  owner: string;
+  path: string;
+}
+
+/**
+ * The steps of one person never replay with the password of another. Without a
+ * login there is no file, so nothing is recorded or replayed.
+ */
+export function playbookFileOf(dir: string, owner: string | null): PlaybookFile | null {
+  if (owner === null) return null;
+  // A login can contain a slash or dots, so only its hash becomes a file name.
+  return { owner, path: join(dir, `${createHash("sha256").update(owner, "utf8").digest("hex")}.json`) };
+}
+
+export async function loadPlaybook(file: PlaybookFile | null): Promise<Playbook | null> {
+  if (file === null) return null;
   let text: string;
   try {
-    text = await readFile(playbookPath, "utf8");
+    text = await readFile(file.path, "utf8");
   } catch {
     return null;
   }
-  return parsePlaybook(parseJson(text));
+  const raw = parseJson(text);
+  return isRecord(raw) && raw.owner === file.owner ? parsePlaybook(raw) : null;
 }
 
-export async function getPlaybookSummary(playbookPath: string): Promise<PlaybookSummary> {
-  const exists = await pathExists(playbookPath);
-  const playbook = await loadPlaybook(playbookPath);
+export async function getPlaybookSummary(file: PlaybookFile | null): Promise<PlaybookSummary> {
+  const exists = file !== null && (await pathExists(file.path));
+  const playbook = await loadPlaybook(file);
   return {
     exists,
     stepCount: playbook?.steps.length ?? 0,
@@ -260,23 +279,23 @@ export async function getPlaybookSummary(playbookPath: string): Promise<Playbook
   };
 }
 
-export async function savePlaybook(playbookPath: string, playbook: Playbook): Promise<void> {
-  await mkdir(dirname(playbookPath), { recursive: true });
-  const tempPath = `${playbookPath}.${randomUUID()}.tmp`;
+export async function savePlaybook(file: PlaybookFile, playbook: Playbook): Promise<void> {
+  await mkdir(dirname(file.path), { recursive: true, mode: 0o700 });
+  const tempPath = `${file.path}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tempPath, `${JSON.stringify(playbook, null, 2)}\n`, {
+    await writeFile(tempPath, `${JSON.stringify({ owner: file.owner, ...playbook }, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });
-    await rename(tempPath, playbookPath);
+    await rename(tempPath, file.path);
   } catch (err) {
     await rm(tempPath, { force: true });
     throw err;
   }
 }
 
-export async function resetPlaybook(playbookPath: string): Promise<void> {
-  await rm(playbookPath, { force: true });
+export async function resetPlaybook(file: PlaybookFile | null): Promise<void> {
+  if (file !== null) await rm(file.path, { force: true });
 }
 
 function parsePlaybook(raw: unknown): Playbook | null {
@@ -352,6 +371,7 @@ interface CredentialRef {
 export function sanitizeRecordedEvents(
   events: RawRecordedEvent[],
   credentials: { username: string; email: string; myid: string; password: string },
+  hosts: readonly string[],
 ): PlaybookStep[] {
   const refs = credentialRefs(credentials);
   const secrets = refs.map((entry) => entry.value).filter((value) => value !== "");
@@ -359,6 +379,7 @@ export function sanitizeRecordedEvents(
   for (const event of events) {
     const urlMatch = toUrlMatch(event.url);
     if (urlMatch === null || event.selector === "") continue;
+    if (!isSignInPage(event.url, hosts)) continue;
     if (containsSecret(event.selector, secrets)) continue;
     const fallbacks = (event.fallbacks ?? []).filter(
       (fallback) => fallback !== "" && !containsSecret(fallback, secrets),
@@ -483,8 +504,11 @@ export interface RunSamlAuthOptions {
   username: string;
   password: string;
   userDomain?: string;
+  /** The only sites that receive the username, the password or a recorded step. */
+  signInHosts?: readonly string[];
   cdpUrl?: string;
-  playbookPath: string;
+  /** The recorded steps of the person who signs in. Null records and replays nothing. */
+  playbook: PlaybookFile | null;
   onUpdate: (update: AuthProgressUpdate) => void;
   /**
    * Nobody is watching. The attempt sends the password once, never retries, and
@@ -510,8 +534,9 @@ export interface RunSamlAuthResult {
 }
 
 interface Settings {
+  hosts: readonly string[];
   cdpUrl: string;
-  playbookPath: string;
+  playbook: PlaybookFile | null;
   onUpdate: (update: AuthProgressUpdate) => void;
   automatic: boolean;
   onPasswordRejected: () => void;
@@ -534,11 +559,15 @@ interface AttemptContext {
   sid: string;
   fixed: Set<string>;
   recorded: RawRecordedEvent[];
+  /** The site of each script context, as Chromium reports it. */
+  origins: Map<unknown, unknown>;
   recording: boolean;
   lastReport: string;
 }
 
 interface PageSnapshot {
+  /** The address of the page that has these fields. */
+  url: string;
   text: string;
   verificationCode: string | null;
   hasEmail: boolean;
@@ -547,6 +576,7 @@ interface PageSnapshot {
 }
 
 const EMPTY_SNAPSHOT: PageSnapshot = {
+  url: "",
   text: "",
   verificationCode: null,
   hasEmail: false,
@@ -586,8 +616,9 @@ function resolveSettings(options: RunSamlAuthOptions): Settings {
     : `${options.username}@${userDomain}`;
   const myid = options.username.split("@")[0] ?? options.username;
   return {
+    hosts: options.signInHosts ?? DEFAULT_SIGN_IN_HOSTS,
     cdpUrl: options.cdpUrl ?? DEFAULT_CDP_URL,
-    playbookPath: options.playbookPath,
+    playbook: options.playbook,
     onUpdate: options.onUpdate,
     automatic: options.automatic === true,
     onPasswordRejected: options.onPasswordRejected ?? (() => undefined),
@@ -613,12 +644,17 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
     sid: "",
     fixed: new Set<string>(),
     recorded: [],
+    origins: new Map<unknown, unknown>(),
     recording: false,
     lastReport: "",
   };
   try {
     cdp.onEvent("Runtime.bindingCalled", (params, sessionId) => {
       onBindingCalled(ctx, params, sessionId);
+    });
+    cdp.onEvent("Runtime.executionContextCreated", (params, sessionId) => {
+      const { context } = params;
+      if (sessionId === ctx.sid && isRecord(context)) ctx.origins.set(context.id, context.origin);
     });
     const created = await cdp.call<{ targetId: string }>("Target.createTarget", {
       url: "about:blank",
@@ -644,11 +680,11 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
     }
 
     const token = await runTier3(ctx);
-    const steps = sanitizeRecordedEvents(ctx.recorded, settings.credentials);
+    const steps = sanitizeRecordedEvents(ctx.recorded, settings.credentials, settings.hosts);
     let recordedSteps = 0;
-    if (steps.length > 0) {
+    if (steps.length > 0 && settings.playbook !== null) {
       try {
-        await savePlaybook(settings.playbookPath, {
+        await savePlaybook(settings.playbook, {
           version: 1,
           updatedAt: new Date().toISOString(),
           steps,
@@ -668,8 +704,8 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
 
 async function runTier2(ctx: AttemptContext): Promise<string | null> {
   const { settings, session } = ctx;
-  const playbook = await loadPlaybook(settings.playbookPath);
-  const steps = playbook?.steps ?? [];
+  const playbook = await loadPlaybook(settings.playbook);
+  const steps = (playbook?.steps ?? []).filter((step) => isSignInPage(step.urlMatch, settings.hosts));
   const done = new Set<string>();
   let page = "";
   let lastProgress = Date.now();
@@ -704,6 +740,12 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
     })));
     if (pageHost(url) === ctx.serverHost && snap.text.toLowerCase().includes("validation fail")) {
       throw new RetryLoginError(`VPN server showed a validation failure at ${pageKey}`);
+    }
+    if ((snap.hasPassword || snap.hasEmail) && !isSignInPage(snap.url, settings.hosts)) {
+      const problem = `The page at ${originOf(snap.url)} asks for a sign-in, but it is not a known sign-in site.`;
+      if (settings.automatic) throw new BrowserAuthError(problem);
+      console.warn(`browser-auth: ${problem} SIGN_IN_HOSTS lists the known sites.`);
+      return null;
     }
 
     if (sent !== null && !sent.settled) {
@@ -820,17 +862,18 @@ function passwordRejected(sent: SentPassword, page: string, snap: PageSnapshot):
 
 async function runTier3(ctx: AttemptContext): Promise<string> {
   const { settings, session } = ctx;
-  ctx.recording = true;
+  ctx.recording = settings.playbook !== null;
   await ctx.cdp.call("Target.activateTarget", { targetId: ctx.targetId });
-  await ctx.cdp.call("Runtime.addBinding", { name: RECORD_BINDING }, ctx.sid);
-  await ctx.cdp.call("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER_SCRIPT }, ctx.sid);
-  await evaluate(ctx, RECORDER_SCRIPT);
+  if (ctx.recording) {
+    await ctx.cdp.call("Runtime.addBinding", { name: RECORD_BINDING }, ctx.sid);
+    await ctx.cdp.call("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER_SCRIPT }, ctx.sid);
+    await evaluate(ctx, RECORDER_SCRIPT);
+  }
   report(ctx, {
     tier: 3,
     stage: "tier3_fallback",
-    recording: true,
-    message:
-      "Complete sign-in in the remote browser. Your steps will be learned for future logins.",
+    recording: ctx.recording,
+    message: "Complete sign-in in the remote browser.",
   });
 
   const deadline = Date.now() + settings.tier3WaitMs;
@@ -853,7 +896,9 @@ function onBindingCalled(ctx: AttemptContext, params: Record<string, unknown>, s
   if (!ctx.recording || sessionId !== ctx.sid || params.name !== RECORD_BINDING) return;
   if (ctx.recorded.length >= MAX_RECORDED_EVENTS) return;
   const event = parseRecordedEvent(params.payload);
-  if (event !== null) ctx.recorded.push(event);
+  // Any page can call the recorder and name another site, so the site must be the caller's own.
+  if (event === null || ctx.origins.get(params.executionContextId) !== originOf(event.url)) return;
+  ctx.recorded.push(event);
 }
 
 function parseRecordedEvent(payload: unknown): RawRecordedEvent | null {
@@ -900,7 +945,7 @@ async function fillElement(
   value: string,
   submitPattern: string | null,
 ): Promise<boolean> {
-  const result = await evaluate(ctx, callPage(FILL_FN, { selectors, value, submitPattern }));
+  const result = await evaluate(ctx, callPage(FILL_FN, { hosts: ctx.settings.hosts, selectors, value, submitPattern }));
   return isOk(result);
 }
 
@@ -910,7 +955,7 @@ async function clickElement(
   text: string | null,
   pattern: string | null,
 ): Promise<boolean> {
-  const result = await evaluate(ctx, callPage(CLICK_FN, { selectors, text, pattern }));
+  const result = await evaluate(ctx, callPage(CLICK_FN, { hosts: ctx.settings.hosts, selectors, text, pattern }));
   return isOk(result);
 }
 
@@ -931,6 +976,7 @@ export function extractDuoCode(text: string, verificationCode: string | null): s
 function parseSnapshot(value: unknown): PageSnapshot {
   if (!isRecord(value)) return EMPTY_SNAPSHOT;
   return {
+    url: typeof value.url === "string" ? value.url : "",
     text: typeof value.text === "string" ? value.text : "",
     verificationCode: typeof value.verificationCode === "string" ? value.verificationCode : null,
     hasEmail: value.hasEmail === true,
@@ -997,6 +1043,10 @@ function pageHost(url: string): string {
   } catch {
     return "";
   }
+}
+
+function originOf(url: string): string {
+  return URL.canParse(url) ? new URL(url).origin : "an unknown address";
 }
 
 function hostOf(server: string): string {
@@ -1077,6 +1127,7 @@ const SNAPSHOT_FN = `/*uga:snapshot*/ (a) => {${PAGE_HELPERS}
   const code = document.querySelector(".verification-code");
   const trust = firstVisible([a.trustSelector]) || byPattern(a.trustPattern);
   return {
+    url: location.href,
     text: document.body ? document.body.innerText.slice(0, 4000) : "",
     verificationCode: code && code.textContent ? code.textContent.trim() : null,
     hasEmail: firstVisible([a.emailSelector]) !== null,
@@ -1085,7 +1136,9 @@ const SNAPSHOT_FN = `/*uga:snapshot*/ (a) => {${PAGE_HELPERS}
   };
 }`;
 
-const FILL_FN = `/*uga:fill*/ async (a) => {${PAGE_HELPERS}
+const FILL_FN = `/*uga:fill*/ async (a) => {${IN_PAGE_SIGN_IN_CHECK}
+  if (!onSignInPage()) return { ok: false };
+${PAGE_HELPERS}
   const el = firstVisible(a.selectors);
   if (!el) return { ok: false };
   const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -1099,7 +1152,9 @@ const FILL_FN = `/*uga:fill*/ async (a) => {${PAGE_HELPERS}
   return { ok: true, clicked: submit !== null };
 }`;
 
-const CLICK_FN = `/*uga:click*/ (a) => {${PAGE_HELPERS}
+const CLICK_FN = `/*uga:click*/ (a) => {${IN_PAGE_SIGN_IN_CHECK}
+  if (!onSignInPage()) return { ok: false };
+${PAGE_HELPERS}
   let el = firstVisible(a.selectors);
   if (!el && a.text !== null) {
     el = Array.from(document.querySelectorAll(CLICKABLE)).find((c) => visible(c) && labelOf(c) === a.text) || null;

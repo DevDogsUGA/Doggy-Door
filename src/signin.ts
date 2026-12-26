@@ -11,6 +11,7 @@ import { parseRouteList } from "./captive-portal.ts";
 import { intEnv, textEnv } from "./env.ts";
 import { DeviceStore } from "./signin-devices.ts";
 import { createSignInHttpServer, portalOriginOf } from "./signin-http.ts";
+import { parseSignInHosts } from "./signin-hosts.ts";
 import { SignInLimits } from "./signin-limits.ts";
 import { DEFAULT_SIGNIN_SOCKET, startPortalSocket } from "./signin-protocol.ts";
 import { SignInService, type SignInConfig, type SignInDeps } from "./signin-service.ts";
@@ -32,7 +33,8 @@ export function loadSignInConfig(env: NodeJS.ProcessEnv = process.env): SignInPr
     vpnUserDomain: textEnv(env, "VPN_USER_DOMAIN", "uga.edu"),
     allowedCidrs: parseRouteList(textEnv(env, "VPN_ROUTES", "128.192.0.0/16")),
     cdpUrl: textEnv(env, "CDP_URL", "http://127.0.0.1:9222"),
-    playbookPath: join(stateDir, "saml_playbook.json"),
+    signInHosts: parseSignInHosts(textEnv(env, "SIGN_IN_HOSTS", "")),
+    playbookDir: join(stateDir, "playbooks"),
     host: textEnv(env, "SIGNIN_HOST", "127.0.0.1"),
     port: intEnv(env, "SIGNIN_PORT", 8082),
     socketPath: textEnv(env, "SIGNIN_SOCKET", DEFAULT_SIGNIN_SOCKET),
@@ -87,7 +89,7 @@ export async function startSignIn(
     devices,
     portalOrigin: config.portalOrigin,
     publicKey: vapid.publicKey,
-    playbookPath: config.playbookPath,
+    playbookDir: config.playbookDir,
     log,
   });
   const port = await listen(web, config.port, config.host);
