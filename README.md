@@ -118,8 +118,8 @@ CHROME_PATH=/path/to/chrome npm run test:browser
 ### Known limits
 
 - The portal's process receives the VPN session token, because it starts the tunnel. Someone who controls that process can use the VPN session until it ends.
-- That person can also show a false password form. Splitting the processes protects saved passwords, not a password typed into a changed page.
-- `signin` sees the password during each sign-in, and so does the remote browser. `vpn` shares a network with that browser and can reach its DevTools port. Someone who controls `vpn` can read a password while a sign-in runs, but not a password that is only saved.
+- That person can also show a false password form, or use a visiting device's saved password to start a sign-in. `vpn` shares a network with the remote browser and can read the password there through its DevTools port. A saved password stays safe only while its device does not open the portal and its cookie does not reach `vpn`.
+- `signin` sees the password during each sign-in, and so does the remote browser.
 - The status page shows the current Duo code and MyID to every device that can open the portal.
 - Any app or web page that contacts a UGA site can start an automatic sign-in on a device that has a saved password. Deny a Duo request that you did not expect.
-- Tailscale Serve cleans an escaped path such as `/reauth/..%2fx` and sends it to the portal, or to the remote desktop on port `8443`. The browser adds the device cookie to that request. The receiver gets the encrypted copy, which is useless without the key in `signin`.
+- Tailscale Serve cleans an escaped path such as `/reauth/..%2fx` and sends it to the portal, or to the remote desktop on port `8443`. The browser adds the device cookie to that request. The receiver gets the encrypted copy but not the key. Someone who controls `vpn` can still send that copy to `signin` and start a sign-in with it.
