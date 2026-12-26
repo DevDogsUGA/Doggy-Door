@@ -2,6 +2,7 @@ import {
   createCipheriv,
   createECDH,
   createPrivateKey,
+  createPublicKey,
   generateKeyPairSync,
   hkdfSync,
   randomBytes,
@@ -10,6 +11,7 @@ import {
 } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { createStateFile, readStateFile } from "./state-file.ts";
 
 export const DEFAULT_VAPID_KEY_FILE = "/run/secrets/vapid.json";
 export const DEFAULT_PUSH_SUBSCRIPTIONS_PATH = "/data/push_subscriptions.json";
@@ -85,59 +87,47 @@ export function normalizePeerIp(raw: string | undefined): string {
   return first.startsWith("::ffff:") ? first.slice(7) : first;
 }
 
-export function generateVapidKeys(subject = DEFAULT_VAPID_SUBJECT): VapidKeys {
-  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const jwk = publicKey.export({ format: "jwk" }) as { x?: string; y?: string };
-  if (typeof jwk.x !== "string" || typeof jwk.y !== "string") {
+function rawPublicKey(key: KeyObject): string {
+  const { x, y } = key.export({ format: "jwk" });
+  if (typeof x !== "string" || typeof y !== "string") {
     throw new Error("Failed to export P-256 public key coordinates.");
   }
-  const rawPub = Buffer.concat([Buffer.from([0x04]), base64UrlDecode(jwk.x), base64UrlDecode(jwk.y)]);
-  const privateKeyPem = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
-  return {
-    publicKey: base64UrlEncode(rawPub),
-    privateKeyPem,
-    subject,
-  };
+  return base64UrlEncode(Buffer.concat([Buffer.from([0x04]), base64UrlDecode(x), base64UrlDecode(y)]));
 }
 
-export async function ensureVapidKeys(
-  keyFile: string,
-  subject = DEFAULT_VAPID_SUBJECT,
-): Promise<VapidKeys> {
-  try {
-    const text = await readFile(keyFile, "utf8");
-    const parsed = JSON.parse(text) as Partial<VapidKeys>;
-    if (
-      typeof parsed.publicKey === "string" &&
-      parsed.publicKey.length > 0 &&
-      typeof parsed.privateKeyPem === "string" &&
-      parsed.privateKeyPem.includes("PRIVATE KEY")
-    ) {
-      return {
-        publicKey: parsed.publicKey,
-        privateKeyPem: parsed.privateKeyPem,
-        subject: typeof parsed.subject === "string" && parsed.subject.length > 0 ? parsed.subject : subject,
-      };
-    }
-    throw new Error("VAPID key file has an invalid format.");
-  } catch (err: unknown) {
-    if (!isErrnoCode(err, "ENOENT")) {
-      throw err instanceof Error ? err : new Error("Could not read VAPID key file.");
-    }
-  }
+export function generateVapidKeys(subject = DEFAULT_VAPID_SUBJECT): VapidKeys {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const privateKeyPem = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  return { publicKey: rawPublicKey(publicKey), privateKeyPem, subject };
+}
 
-  const keys = generateVapidKeys(subject);
-  await mkdir(dirname(keyFile), { recursive: true, mode: 0o700 });
+// Returns null instead of an error, because an error from JSON.parse quotes its input.
+function parseVapidKeys(value: unknown, subject: string): VapidKeys | null {
+  if (!isPlainObject(value)) return null;
+  const { publicKey, privateKeyPem, subject: saved } = value;
+  if (typeof publicKey !== "string" || typeof privateKeyPem !== "string") return null;
   try {
-    await writeFile(keyFile, `${JSON.stringify(keys, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-    await chmod(keyFile, 0o600);
-    return keys;
-  } catch (err: unknown) {
-    if (isErrnoCode(err, "EEXIST")) {
-      return ensureVapidKeys(keyFile, subject);
-    }
-    throw new Error("Could not create VAPID key file.");
+    if (rawPublicKey(createPublicKey(privateKeyPem)) !== publicKey) return null;
+  } catch {
+    return null;
   }
+  return { publicKey, privateKeyPem, subject: typeof saved === "string" && saved !== "" ? saved : subject };
+}
+
+/** Reads the push key, or creates it when there is none. It never replaces a file, not even a damaged one. */
+export async function ensureVapidKeys(keyFile: string, subject = DEFAULT_VAPID_SUBJECT): Promise<VapidKeys> {
+  let saved = await readStateFile(keyFile);
+  if (saved === undefined) {
+    const keys = generateVapidKeys(subject);
+    if (await createStateFile(keyFile, keys)) return keys;
+    // Another process created it first.
+    saved = await readStateFile(keyFile);
+  }
+  const keys = parseVapidKeys(saved, subject);
+  if (keys !== null) return keys;
+  throw new Error(
+    `The push key file ${keyFile} is damaged. Restore it, or delete it to get a new key. With a new key, every device must turn on alerts again.`,
+  );
 }
 
 /** Builds an RFC 8292 VAPID Authorization header using ES256 (IEEE P1363 signature). */
