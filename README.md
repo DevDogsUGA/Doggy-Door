@@ -14,8 +14,26 @@ Four containers share one Docker network namespace owned by `vpn`:
 ### Three-tier sign-in flow
 
 1. Tier 1 direct non-SAML AnyConnect: attempts standard AnyConnect aggregate-auth (`DefaultWEBVPNGroup`) with a 75-second timeout for RADIUS Duo push. The portal displays the account name and exact request timestamp so you can verify the push source before tapping Approve on your phone.
-2. Tier 2 automated Chrome over CDP: when Tier 1 fails or you choose the "Enter a code" Duo method, drives Chromium over CDP to replay any learned playbook first and fall back to built-in Duo SSO heuristics with Verified Push code extraction (three to six digits).
-3. Tier 3 remote browser with recorder: when Tier 2 stalls or you switch manually, keeps the same tab open on port `8443` and injects a CDP DOM recorder. Recorded steps are sanitized into credential placeholders (`$EMAIL`, `$MYID`, `$USERNAME`, `$PASSWORD`) and written to `saml_playbook.json` in the `signin-state` volume.
+2. Tier 2 automated Chrome over CDP: when Tier 1 fails or you choose the "Enter a code" Duo method, drives Chromium over CDP to replay your own recorded steps first and fall back to built-in Duo SSO heuristics with Verified Push code extraction (three to six digits).
+3. Tier 3 remote browser with recorder: when Tier 2 stalls or you switch manually, keeps the same tab open on port `8443` and injects a CDP DOM recorder. Recorded steps are sanitized into credential placeholders (`$EMAIL`, `$MYID`, `$USERNAME`, `$PASSWORD`) and written to `playbooks/` in the `signin-state` volume, in one file per Tailscale login.
+
+### Recorded steps belong to one person
+
+`signin` identifies a person by the `Tailscale-User-Login` header, which Tailscale Serve sets. Each login has its own file of recorded steps, and "Delete recorded steps" deletes only yours. The steps of one person never replay with the password of another. A tagged device has no login. It can sign in, but it records and replays nothing.
+
+A saved password also belongs to the login that saved it. When the device changes to another login, `signin` refuses the cookie and the portal says that the device was reset.
+
+### Known sign-in sites
+
+The automation enters a username or a password only on an `https` page whose host is in `SIGN_IN_HOSTS`. An entry matches itself and its subdomains, on any port. Recorded steps on other sites are neither saved nor replayed. When another site asks for a sign-in, an automatic attempt stops and names the site. A manual attempt moves to the remote browser, and the log names the site.
+
+**The default, `uga.edu,duosecurity.com`, is not confirmed.** Nothing in this repository records the real sign-in addresses. Confirm the list before you rely on automatic sign-in. If you have recorded steps from an earlier version, this command prints only their hosts:
+
+```bash
+sudo grep -o '"urlMatch": "https\?://[^/"]*' data/saml_playbook.json | sort -u
+```
+
+Exact hosts are safer than whole domains. Other Duo customers also have pages under `duosecurity.com`, and many people can publish pages under `uga.edu`.
 
 ### Duo methods
 
@@ -77,16 +95,13 @@ While the VPN tunnel is down and `CAPTIVE_PORTAL_ENABLED=true`, `vpn` installs d
 
 ## Upgrade from the shared password
 
-Earlier versions kept one password for everyone in `data/credentials.enc` and its key in the `cred-key` volume. The new version does not read, move or delete these files. It also creates a new push key. **Every user must save the password and turn on alerts again, once per device.**
+Earlier versions kept one password for everyone in `data/credentials.enc` and its key in the `cred-key` volume. They also kept everyone's recorded sign-in steps in `data/saml_playbook.json`. The new version does not read, move or delete these files. It also creates a new push key. **Every user must save the password and turn on alerts again, once per device.**
 
 1. Start the new version with `sudo docker compose up -d --build` and sign in.
-2. Optional: keep the recorded sign-in steps.
+2. Print the hosts of the old recorded steps with the command under [Known sign-in sites](#known-sign-in-sites), and check `SIGN_IN_HOSTS`. Each person records new steps in the remote browser when the automation needs them.
+3. Delete the old password, the old alert subscriptions, the old recorded steps and the volume with the old password key and push key. This cannot be undone.
    ```bash
-   sudo cat data/saml_playbook.json | sudo docker exec -i uga-signin sh -c 'cat > /state/saml_playbook.json'
-   ```
-3. Delete the old password, the old alert subscriptions and the volume with the old password key and push key. This cannot be undone.
-   ```bash
-   sudo rm data/credentials.enc data/push_subscriptions.json
+   sudo rm data/credentials.enc data/push_subscriptions.json data/saml_playbook.json
    sudo docker volume ls --filter name=cred-key
    sudo docker volume rm <the name from the line above>
    ```
@@ -120,6 +135,8 @@ CHROME_PATH=/path/to/chrome npm run test:browser
 - The portal's process receives the VPN session token, because it starts the tunnel. Someone who controls that process can use the VPN session until it ends.
 - That person can also show a false password form, or use a visiting device's saved password to start a sign-in. `vpn` shares a network with the remote browser and can read the password there through its DevTools port. A saved password stays safe only while its device does not open the portal and its cookie does not reach `vpn`.
 - `signin` sees the password during each sign-in, and so does the remote browser.
+- Everyone shares one Chromium profile. Someone who uses the remote browser can change it, for example with an extension that reads the passwords that other people enter later. Separate recorded steps and the list of sign-in sites do not prevent that.
+- `signin` trusts the login header because only the shared network can reach port `8082`. Programs in that network, such as `vpn` and an extension in the remote browser, can send any login. They could delete that person's recorded steps or record new ones on a known sign-in site. They still need the device cookie to use a saved password.
 - The status page shows the current Duo code and MyID to every device that can open the portal.
 - Any app or web page that contacts a UGA site can start an automatic sign-in on a device that has a saved password. Deny a Duo request that you did not expect.
 - Tailscale Serve cleans an escaped path such as `/reauth/..%2fx` and sends it to the portal, or to the remote desktop on port `8443`. The browser adds the device cookie to that request. The receiver gets the encrypted copy but not the key. Someone who controls `vpn` can still send that copy to `signin` and start a sign-in with it.
