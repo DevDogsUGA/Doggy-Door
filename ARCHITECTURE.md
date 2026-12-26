@@ -37,6 +37,8 @@ Doggy Door shares one UGA VPN session with a tailnet. Four containers share the 
 8. Logs contain no password, cookie, token, code or key.
 9. Recorded steps and device records belong to one Tailscale login, taken from the header that Serve sets. Without a login, nothing is recorded or replayed.
 10. The browser automation enters a username or a password only on `https` pages of `SIGN_IN_HOSTS`. The page script checks this in the same step as the fill.
+11. Page scripts run synchronously, and no call waits for a promise of the page. A page could otherwise forge the result or never answer. Every browser call has a time limit.
+12. Time limits in memory use a clock that does not change with the system time.
 
 The browser profile is still shared. Someone who uses the remote browser can change it and read what other people enter later.
 
