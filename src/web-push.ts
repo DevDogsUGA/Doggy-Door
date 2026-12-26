@@ -9,19 +9,13 @@ import {
   sign as cryptoSign,
   type KeyObject,
 } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { createStateFile, readStateFile } from "./state-file.ts";
 
-export const DEFAULT_VAPID_KEY_FILE = "/run/secrets/vapid.json";
-export const DEFAULT_PUSH_SUBSCRIPTIONS_PATH = "/data/push_subscriptions.json";
-
 const DEFAULT_VAPID_SUBJECT = "https://github.com/DevDogsUGA/Doggy-Door";
-const DEFAULT_COOLDOWN_MS = 20_000;
-const PENDING_TARGET_TTL_MS = 10 * 60_000;
 const PUSH_TIMEOUT_MS = 10_000;
 const RECORD_SIZE = 4096;
-const MAX_SUBSCRIPTIONS = 32;
 
 export interface VapidKeys {
   publicKey: string;
@@ -35,33 +29,6 @@ export interface PushSubscriptionInput {
     p256dh: string;
     auth: string;
   };
-}
-
-export interface StoredPushSubscription extends PushSubscriptionInput {
-  peerIp: string;
-  muted: boolean;
-  createdAt: string;
-}
-
-export interface PendingTarget {
-  host: string;
-  port: number;
-  seenAt: number;
-}
-
-/** The service worker writes the alert text and picks the page, so only the hostname is sent. */
-export interface WebPushPayload {
-  host: string | null;
-}
-
-export interface WebPushManagerOptions {
-  vapidKeyFile: string;
-  subscriptionsPath: string;
-  subject?: string;
-  cooldownMs?: number;
-  fetchImpl?: typeof fetch;
-  now?: () => number;
-  log?: (message: string) => void;
 }
 
 function isErrnoCode(err: unknown, code: string): boolean {
@@ -266,177 +233,4 @@ export async function sendWebPush(
   });
   await response.body?.cancel();
   return response.status;
-}
-
-export class WebPushManager {
-  readonly #vapidKeyFile: string;
-  readonly #subscriptionsPath: string;
-  readonly #subject: string;
-  readonly #cooldownMs: number;
-  readonly #fetchImpl: typeof fetch;
-  readonly #now: () => number;
-  readonly #log: (message: string) => void;
-  #keys: VapidKeys | null = null;
-  #subscriptions: StoredPushSubscription[] = [];
-  readonly #lastSentByPeer = new Map<string, number>();
-  readonly #pendingByPeer = new Map<string, PendingTarget>();
-
-  constructor(options: WebPushManagerOptions) {
-    this.#vapidKeyFile = options.vapidKeyFile.trim();
-    this.#subscriptionsPath = options.subscriptionsPath.trim();
-    this.#subject = options.subject ?? DEFAULT_VAPID_SUBJECT;
-    this.#cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-    this.#fetchImpl = options.fetchImpl ?? fetch;
-    this.#now = options.now ?? (() => Date.now());
-    this.#log = options.log ?? ((msg) => console.log(msg));
-  }
-
-  get publicKey(): string | null {
-    return this.#keys?.publicKey ?? null;
-  }
-
-  async init(): Promise<void> {
-    this.#keys = await ensureVapidKeys(this.#vapidKeyFile, this.#subject);
-    await this.#loadSubscriptions();
-  }
-
-  async subscribe(peerIpRaw: string, input: unknown, muted = false): Promise<StoredPushSubscription> {
-    const peerIp = normalizePeerIp(peerIpRaw);
-    if (peerIp.length === 0) {
-      throw new Error("Could not determine client IP for push subscription.");
-    }
-    const valid = validatePushSubscription(input);
-    const record: StoredPushSubscription = {
-      ...valid,
-      peerIp,
-      muted,
-      createdAt: new Date(this.#now()).toISOString(),
-    };
-    this.#subscriptions = this.#subscriptions.filter((sub) => sub.endpoint !== record.endpoint);
-    this.#subscriptions.push(record);
-    if (this.#subscriptions.length > MAX_SUBSCRIPTIONS) {
-      this.#subscriptions = this.#subscriptions.slice(-MAX_SUBSCRIPTIONS);
-    }
-    await this.#saveSubscriptions();
-    return record;
-  }
-
-  async unsubscribe(endpoint: string): Promise<boolean> {
-    const before = this.#subscriptions.length;
-    this.#subscriptions = this.#subscriptions.filter((sub) => sub.endpoint !== endpoint);
-    if (this.#subscriptions.length === before) return false;
-    await this.#saveSubscriptions();
-    return true;
-  }
-
-  hasSubscriptionForPeer(peerIpRaw: string): boolean {
-    const peerIp = normalizePeerIp(peerIpRaw);
-    return this.#subscriptions.some((sub) => sub.peerIp === peerIp && !sub.muted);
-  }
-
-  recordIntercept(peerIpRaw: string, host: string, port = 443): PendingTarget {
-    const peerIp = normalizePeerIp(peerIpRaw);
-    const target: PendingTarget = { host, port, seenAt: this.#now() };
-    if (peerIp.length > 0) {
-      this.#pendingByPeer.set(peerIp, target);
-    }
-    return target;
-  }
-
-  getPendingTarget(peerIpRaw: string): PendingTarget | null {
-    const peerIp = normalizePeerIp(peerIpRaw);
-    if (peerIp.length === 0) return null;
-    const target = this.#pendingByPeer.get(peerIp);
-    if (target === undefined) return null;
-    if (this.#now() - target.seenAt > PENDING_TARGET_TTL_MS) {
-      this.#pendingByPeer.delete(peerIp);
-      return null;
-    }
-    return { ...target };
-  }
-
-  clearPendingTargets(): void {
-    this.#pendingByPeer.clear();
-  }
-
-  async notifyIntercept(peerIpRaw: string, host: string | null): Promise<number> {
-    const peerIp = normalizePeerIp(peerIpRaw);
-    if (host !== null) this.recordIntercept(peerIp, host, 443);
-
-    if (this.#keys === null || peerIp.length === 0) return 0;
-    const now = this.#now();
-    const lastSent = this.#lastSentByPeer.get(peerIp) ?? 0;
-    if (now - lastSent < this.#cooldownMs) return 0;
-
-    const matching = this.#subscriptions.filter((sub) => sub.peerIp === peerIp && !sub.muted);
-    if (matching.length === 0) return 0;
-    this.#lastSentByPeer.set(peerIp, now);
-
-    const payload: WebPushPayload = { host };
-
-    let sent = 0;
-    let removedAny = false;
-    for (const sub of matching) {
-      try {
-        const status = await sendWebPush(this.#keys, sub, payload, this.#fetchImpl, now);
-        if (status === 404 || status === 410) {
-          this.#subscriptions = this.#subscriptions.filter((item) => item.endpoint !== sub.endpoint);
-          removedAny = true;
-          this.#log("web-push: removed expired subscription");
-        } else if (status >= 200 && status < 300) {
-          sent += 1;
-        } else {
-          this.#log(`web-push: relay returned HTTP ${status}`);
-        }
-      } catch (err: unknown) {
-        const name = err instanceof Error ? err.name : "UnknownError";
-        this.#log(`web-push: send failed (${name})`);
-      }
-    }
-
-    if (removedAny) {
-      await this.#saveSubscriptions().catch(() => undefined);
-    }
-    return sent;
-  }
-
-  async #loadSubscriptions(): Promise<void> {
-    try {
-      const text = await readFile(this.#subscriptionsPath, "utf8");
-      const parsed: unknown = JSON.parse(text);
-      if (!Array.isArray(parsed)) {
-        this.#subscriptions = [];
-        return;
-      }
-      const loaded: StoredPushSubscription[] = [];
-      for (const item of parsed) {
-        if (!isPlainObject(item) || typeof item.peerIp !== "string") continue;
-        try {
-          const valid = validatePushSubscription(item);
-          loaded.push({
-            ...valid,
-            peerIp: normalizePeerIp(item.peerIp),
-            muted: item.muted === true,
-            createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString(),
-          });
-        } catch {
-          // Ignore corrupted subscription entries.
-        }
-      }
-      this.#subscriptions = loaded;
-    } catch (err: unknown) {
-      if (!isErrnoCode(err, "ENOENT")) {
-        this.#log("web-push: could not load saved subscriptions");
-      }
-      this.#subscriptions = [];
-    }
-  }
-
-  async #saveSubscriptions(): Promise<void> {
-    await mkdir(dirname(this.#subscriptionsPath), { recursive: true, mode: 0o700 });
-    const tempPath = `${this.#subscriptionsPath}.tmp.${randomBytes(6).toString("hex")}`;
-    await writeFile(tempPath, `${JSON.stringify(this.#subscriptions, null, 2)}\n`, { mode: 0o600 });
-    await chmod(tempPath, 0o600);
-    await rename(tempPath, this.#subscriptionsPath);
-  }
 }

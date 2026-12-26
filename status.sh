@@ -1,3 +1,3 @@
 #!/bin/sh
-# Follow the watchdog's log (Ctrl+C to stop following).
-exec sudo docker logs --tail 40 -f uga-vpn
+# Follow the logs of the tunnel and the sign-in process (Ctrl+C to stop following).
+exec sudo docker compose logs --tail 40 -f vpn signin
