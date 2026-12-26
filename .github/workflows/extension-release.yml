@@ -47,6 +47,8 @@ jobs:
           name: extension-packages
           path: dist/extension/*.zip
           if-no-files-found: error
+          # Without this, running only this job again fails.
+          overwrite: true
 
   # This job sees the store credentials. It installs nothing and takes one file from the repository.
   publish:
