@@ -9,6 +9,7 @@ import {
   extractDuoCode,
   getPlaybookSummary,
   loadPlaybook,
+  PasswordRejectedError,
   relaxCookies,
   resetPlaybook,
   runSamlAuth,
@@ -557,4 +558,105 @@ describe("runSamlAuth", () => {
       assert.equal(browser.tabClosed, true);
       assert.equal(browser.closed, true);
     }));
+});
+
+describe("runSamlAuth without a person watching", () => {
+  const PAGES: Record<string, FakePage> = {
+    [LOGIN_URL]: { hasEmail: true, next: PASSWORD_URL },
+    [PASSWORD_URL]: { hasPassword: true, next: DUO_URL },
+    [DUO_URL]: { text: "Enter this code 0482 in Duo Mobile" },
+  };
+
+  async function run(
+    browser: FakeBrowser,
+    options: Partial<Parameters<typeof runSamlAuth>[0]> = {},
+  ): Promise<{ error: unknown; sessions: number; passwords: number; rejected: number; stages: string[] }> {
+    return withTempDir(async (dir) => {
+      const seen = { sessions: 0, rejected: 0, stages: [] as string[] };
+      const error = await runSamlAuth({
+        startSession: async () => {
+          seen.sessions += 1;
+          return makeSession();
+        },
+        username: CREDS.username,
+        password: CREDS.password,
+        playbookPath: join(dir, "missing.json"),
+        automatic: true,
+        onPasswordRejected: () => (seen.rejected += 1),
+        onUpdate: (update) => seen.stages.push(update.stage),
+        tier2StallMs: 40,
+        duoWaitMs: 20,
+        tier3WaitMs: 40,
+        pollIntervalMs: 1,
+        createCdp: async () => browser,
+        ...options,
+      }).then(() => null, (err: unknown) => err);
+      const passwords = browser.actions.filter((action) => action.args.value === CREDS.password).length;
+      return { ...seen, error, passwords };
+    });
+  }
+
+  it("fails instead of waiting in the remote browser when nobody answers Duo", async () => {
+    const browser = new FakeBrowser(PAGES, LOGIN_URL, () => false);
+    const result = await run(browser);
+    assert.ok(result.error instanceof BrowserAuthError && !(result.error instanceof PasswordRejectedError));
+    assert.match(result.error.message, /Duo/);
+    assert.equal(result.rejected, 0);
+    assert.equal(result.stages.includes("tier3_fallback"), false);
+    assert.equal(browser.tabClosed, true);
+
+    const manual = await run(new FakeBrowser(PAGES, LOGIN_URL, () => false), { automatic: false });
+    assert.ok(manual.stages.includes("tier3_fallback"), "a person still gets the remote browser");
+  });
+
+  it("still opens the remote browser when a person asks for it", async () => {
+    const result = await run(new FakeBrowser(PAGES, LOGIN_URL, () => false), { fallbackSignal: AbortSignal.abort() });
+    assert.ok(result.stages.includes("tier3_fallback"));
+  });
+
+  it("reports a rejected password when the form shows a new error or comes back", async () => {
+    const stays = new FakeBrowser({ ...PAGES, [PASSWORD_URL]: { hasPassword: true } }, LOGIN_URL, () => false);
+    stays.onSnapshot = (url, count) => {
+      if (url === PASSWORD_URL && count === 3) stays.pages[PASSWORD_URL]!.text = "Incorrect username or password.";
+    };
+    const reloads = new FakeBrowser({ ...PAGES, [PASSWORD_URL]: { hasPassword: true } }, LOGIN_URL, () => false);
+    reloads.onSnapshot = (url, count) => {
+      if (url === PASSWORD_URL) reloads.pages[PASSWORD_URL]!.hasPassword = count !== 3;
+    };
+    for (const browser of [stays, reloads]) {
+      const result = await run(browser);
+      assert.ok(result.error instanceof PasswordRejectedError);
+      assert.equal(result.rejected, 1);
+      assert.equal(result.passwords, 1);
+    }
+  });
+
+  it("does not call an unclear failure a rejected password", async () => {
+    const form = { hasPassword: true };
+    const quiet = new FakeBrowser({ ...PAGES, [PASSWORD_URL]: form }, LOGIN_URL, () => false);
+    const wordy = new FakeBrowser(
+      { ...PAGES, [PASSWORD_URL]: { ...form, text: "Never share an invalid link" } },
+      LOGIN_URL,
+      () => false,
+    );
+    const afterDuo = new FakeBrowser({ ...PAGES }, LOGIN_URL, () => false);
+    afterDuo.onSnapshot = (url, count) => {
+      if (url === DUO_URL && count === 3) afterDuo.url = PASSWORD_URL;
+    };
+    for (const browser of [quiet, wordy, afterDuo]) {
+      const result = await run(browser);
+      assert.ok(result.error instanceof BrowserAuthError && !(result.error instanceof PasswordRejectedError));
+      assert.equal(result.rejected, 0);
+      assert.equal(result.passwords, 1, "the password is sent once");
+    }
+  });
+
+  it("does not start over after a validation failure", async () => {
+    const failure = { "https://vpn.example.test/": { text: "Validation failed" } };
+    const page = { ...PAGES, [PASSWORD_URL]: { hasPassword: true, next: "https://vpn.example.test/" }, ...failure };
+    const automatic = await run(new FakeBrowser(page, LOGIN_URL, () => false));
+    assert.equal(automatic.sessions, 1);
+    const manual = await run(new FakeBrowser(page, LOGIN_URL, () => false), { automatic: false });
+    assert.equal(manual.sessions, 3);
+  });
 });

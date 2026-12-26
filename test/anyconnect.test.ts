@@ -205,3 +205,16 @@ test("logout ignores network errors", async () => {
 
   await assert.doesNotReject(logout("TOKEN123", { fetchImpl }));
 });
+
+test("loginPassword stops when its signal fires", async () => {
+  const controller = new AbortController();
+  const fetchImpl = ((_url: string, init: RequestInit) =>
+    new Promise((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      controller.abort();
+    })) as typeof fetch;
+  await assert.rejects(
+    loginPassword({ username: "tester", password: "test", fetchImpl, signal: controller.signal }),
+    LoginError,
+  );
+});
