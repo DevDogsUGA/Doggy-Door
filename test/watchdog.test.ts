@@ -219,6 +219,7 @@ describe("loadConfig", () => {
     assert.equal(config.vpnUserDomain, "uga.edu");
     assert.equal(config.vpnRoutes, "128.192.0.0/16");
     assert.equal(config.cdpUrl, "http://127.0.0.1:9222");
+    assert.deepEqual(config.signInHosts, ["uga.edu", "duosecurity.com"]);
     assert.equal(config.webPort, 9090);
     assert.equal(config.captivePortalEnabled, false);
     assert.equal(config.captivePortalPort, 8088);
@@ -316,7 +317,7 @@ describe("Watchdog sign-in pipeline", () => {
     const session = fakeSession("session-cookie", finished);
     const samlCalls: RunSamlAuthOptions[] = [];
     const h = makeHarness(
-      {},
+      loadConfig({ SIGN_IN_HOSTS: "sso.uga.edu" }),
       {
         loginPassword: async () => {
           throw new LoginError("VPN server did not accept the sign-in");
@@ -333,6 +334,7 @@ describe("Watchdog sign-in pipeline", () => {
       await waitFor(() => settled(h.watchdog), "tunnel connected");
 
       assert.equal(samlCalls.length, 1);
+      assert.deepEqual([samlCalls[0]?.signInHosts, samlCalls[0]?.playbook], [["sso.uga.edu"], null]);
       assert.deepEqual(finished, ["saml-token"]);
       assert.deepEqual(h.tokens, ["session-cookie"]);
       const status = h.watchdog.getStatus();

@@ -16,7 +16,7 @@ Three containers share one Docker network namespace owned by `vpn`:
 2. Tier 2 automated Chrome over CDP: when Tier 1 fails or you choose the "Enter a code" Duo method, drives Chromium over CDP with built-in Duo SSO heuristics and reads the Verified Push code (three to six digits).
 3. Tier 3 remote browser: when Tier 2 stalls or you switch manually, keeps the same tab open on port `8443`. The portal cannot tell people apart, so it no longer records or replays sign-in steps.
 
-The browser automation enters a username or a password only on `https` pages of `uga.edu` and `duosecurity.com`. On any other site it stops and leaves the remote browser to you.
+The browser automation enters a username or a password only on `https` pages of the sites in `SIGN_IN_HOSTS` and their subdomains. On any other site it stops and leaves the remote browser to you. The default, `uga.edu,duosecurity.com`, is not confirmed. If the automation stops at a real UGA page, add the host that the log names.
 
 ### Duo methods
 
