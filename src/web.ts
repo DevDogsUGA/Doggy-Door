@@ -11,7 +11,7 @@ export interface WebServerOptions {
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8080;
-const DEFAULT_TITLE = "Doggy-Door";
+const DEFAULT_TITLE = "Doggy Door";
 const MAX_BODY_BYTES = 16 * 1024;
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
@@ -418,8 +418,8 @@ function renderManifest(title: string): string {
       start_url: "/",
       scope: "/",
       display: "standalone",
-      background_color: "#0e1116",
-      theme_color: "#1d4ed8",
+      background_color: "#ffffff",
+      theme_color: "#141615",
       icons: [
         {
           src: "/icon.svg",
@@ -434,12 +434,7 @@ function renderManifest(title: string): string {
   );
 }
 
-const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-<rect width="128" height="128" rx="28" fill="#1d4ed8"/>
-<rect x="26" y="22" width="76" height="84" rx="14" fill="#ffffff"/>
-<path d="M44 96V64a20 20 0 0 1 40 0v32z" fill="#1d4ed8"/>
-<circle cx="88" cy="64" r="5" fill="#1d4ed8"/>
-</svg>`;
+const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><path fill="#141615" d="M0 0h128v128H0z"/><path fill="#fff" d="M30 18h68v92H30z"/><path fill="#141615" d="M44 58h40v52H44z"/><path fill="#fff" d="M50 64h28v36H50z"/></svg>`;
 
 function renderServiceWorker(title: string, allowedDomain: string): string {
   const domain = allowedDomain.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
@@ -520,129 +515,112 @@ ${PAGE_CSS}
 </head>
 <body>
 <main>
-<header>
-<h1>${safeTitle}</h1>
-</header>
-
-<section id="banner" class="banner" role="status" aria-live="polite">
-<p id="banner-title" class="banner-title">Checking status</p>
-<p id="banner-detail" class="muted"></p>
-<p id="portal-note" class="muted hidden"></p>
+<header>${safeTitle}</header>
+<section id="banner" class="banner" role="status" aria-atomic="true">
+<div>
+<h1 id="banner-title">Checking VPN status</h1>
+<p id="duo-code" class="code"></p>
+<p id="banner-detail"></p>
+</div>
+</section>
+<p id="attempt-error" class="msg hidden" role="alert"></p>
+<section id="return-card" class="hidden">
+<p id="return-text"></p>
+<a id="return-link" class="primary hidden"></a>
 </section>
 
-<section id="return-card" class="card hidden" role="status" aria-live="polite">
-<p id="return-text" class="label"></p>
-<a id="return-link" class="button secondary">Open destination</a>
+<section id="push-card" class="hidden">
+<div class="row"><span>Account</span><strong id="push-account"></strong></div>
+<div class="row" id="request-row"><span>Requested</span><strong id="push-time"></strong></div>
+<p class="inset warning">Deny any request you didn't start.</p>
+<div id="duo-card" class="inset hidden">
+<button type="button" id="copy-duo" class="primary">Copy code</button>
+</div>
 </section>
 
-<section class="card" aria-live="polite" id="progress-card">
+<div id="fallback-card" class="inset hidden">
+<p id="recording-note" class="hidden">The gateway records these steps for future sign-ins.</p>
+<a id="fallback-open" class="primary" target="_blank" rel="noopener">Open remote browser</a>
+</div>
+
+<section id="saved-card" class="hidden">
 <div class="row">
-<h2>Sign-in progress</h2>
-<span id="tier-badge" class="badge hidden"></span>
-</div>
-<p id="stage" class="muted">No sign-in in progress.</p>
-<p id="attempt-error" class="msg error hidden" role="alert"></p>
-
-<div id="push-card" class="push hidden">
-<p class="label">Duo push requested from ${safeTitle}</p>
-<p id="push-account" class="push-detail"></p>
-<p id="push-time" class="push-time"></p>
-<p id="push-hint" class="muted">Verify this request matches before tapping Approve on your phone.</p>
-</div>
-
-<div id="duo-card" class="duo hidden">
-<p class="label">Enter this code in Duo Mobile</p>
-<p id="duo-code" class="code" aria-label="Duo verification code"></p>
-<button type="button" id="copy-duo">Copy code</button>
-</div>
-
-<div id="fallback-card" class="stack hidden">
-<div class="actions">
-<a id="fallback-open" class="button" target="_blank" rel="noopener">Open Remote Browser</a>
-<button type="button" id="fallback-switch" class="secondary hidden">Switch to Remote Browser</button>
-</div>
-</div>
-
-<p id="recording-note" class="note hidden">Recording steps to automate future logins.</p>
-</section>
-
-<section id="saved-card" class="card hidden">
-<div class="stack">
-<h2>Saved credentials</h2>
-<p id="saved-account" class="muted"></p>
-<label for="savedDuoMode">Duo method</label>
+<label for="savedDuoMode">Duo</label>
 <select id="savedDuoMode">
-<option value="push">Push: tap Approve</option>
-<option value="verified_push">Push with code: enter a code in Duo Mobile</option>
+<option value="push">Approve a push</option>
+<option value="verified_push">Enter a code</option>
 </select>
-<div class="actions">
-<button type="button" id="saved-push" class="primary">Send Duo Push &amp; Connect</button>
-<button type="button" id="forget-creds" class="secondary">Forget Saved Credentials</button>
 </div>
+<div class="inset">
+<button type="button" id="saved-push" class="primary"></button>
+<button type="button" id="different">Use a different account or password</button>
+<button type="button" id="cancel-renewal" class="hidden">Cancel</button>
+</div>
+</section>
 <p id="saved-message" class="msg hidden" role="status"></p>
+
+<form id="login-form" method="post" action="/api/login" class="hidden">
+<div class="row">
+<label for="username">MyID</label>
+<input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
 </div>
-</section>
-
-<section class="card">
-<h2 id="login-heading">Sign in</h2>
-<form id="login-form" method="post" action="/api/login">
-<div class="stack">
-<label for="username">Username</label>
-<input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required placeholder="MyID or myid@uga.edu">
-
+<div class="row">
 <label for="password">Password</label>
-<input id="password" name="password" type="password" autocomplete="current-password" required placeholder="Password">
-
-<label id="save-creds-row" class="check hidden" for="saveCredentials">
-<input id="saveCredentials" name="saveCredentials" type="checkbox">
-<span>Save credentials securely on this gateway</span>
-</label>
-
-<label for="duoMode">Duo method</label>
-<select id="duoMode" name="duoMode">
-<option value="push">Push: tap Approve</option>
-<option value="verified_push">Push with code: enter a code in Duo Mobile</option>
-</select>
-
-<button type="submit" id="submit" class="primary">Sign in &amp; Connect</button>
-<p id="form-message" class="msg hidden" role="status"></p>
+<div class="box">
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<button type="button" id="show-password" aria-label="Show password">Show</button>
 </div>
+</div>
+<div class="row">
+<label for="duoMode">Duo</label>
+<select id="duoMode" name="duoMode">
+<option value="push">Approve a push</option>
+<option value="verified_push">Enter a code</option>
+</select>
+</div>
+<label id="save-creds-row" class="inset check hidden" for="saveCredentials">
+<input id="saveCredentials" name="saveCredentials" type="checkbox">
+<span>Save my password on this gateway</span>
+<small>Anyone with portal access can start a sign-in with it.</small>
+</label>
+<div class="inset">
+<button type="submit" id="submit" class="primary">Sign in to VPN</button>
+<button type="button" id="cancel" class="hidden">Cancel</button>
+</div>
+<p id="form-message" class="msg hidden" role="status"></p>
 </form>
-</section>
 
-<section id="alerts-card" class="card hidden">
-<div class="stack">
-<h2>Browser sign-in alerts</h2>
-<p id="alerts-detail" class="muted"></p>
-<ol id="alerts-install" class="steps hidden">
-<li>Tap Share in the browser. It may be inside the menu button.</li>
-<li>Tap Add to Home Screen, then Add.</li>
-<li>Open ${safeTitle} from the Home Screen and enable alerts there.</li>
+<p id="action-message" class="msg hidden" role="status"></p>
+<details id="more" class="hidden">
+<summary>More</summary>
+<div class="options">
+<button type="button" id="renew">Sign in again</button>
+<button type="button" id="reconnect">Reconnect with the current session</button>
+<button type="button" id="fallback-switch">Switch to manual sign-in</button>
+<a id="browser-link" target="_blank" rel="noopener">Open remote browser</a>
+<button type="button" id="forget-creds">Remove saved password</button>
+<section id="alerts-card" class="hidden">
+<h2>Sign-in alerts</h2>
+<p id="alerts-detail"></p>
+<ol id="alerts-install" class="hidden">
+<li>Tap Share, then Add to Home Screen.</li>
+<li>Tap Add.</li>
+<li>Open ${safeTitle} from the Home Screen and turn on alerts.</li>
 </ol>
-<div id="alerts-actions" class="actions hidden">
-<button type="button" id="alerts-toggle" class="secondary">Enable Browser Alerts</button>
+<div id="alerts-actions" class="hidden">
+<button type="button" id="alerts-toggle">Turn on alerts</button>
 </div>
 <p id="alerts-message" class="msg hidden" role="status"></p>
-</div>
 </section>
-
-<section id="actions-card" class="card">
-<div class="actions">
-<button type="button" id="reconnect" class="secondary">Reuse Session</button>
-<a id="browser-link" class="button secondary hidden" target="_blank" rel="noopener">Open Remote Browser</a>
-</div>
-<p id="action-message" class="msg hidden" role="status"></p>
-</section>
-
-<details class="card">
-<summary>Learned SAML playbook</summary>
-<div class="stack">
-<p id="playbook-summary" class="muted"></p>
-<p class="muted">Last updated: <span id="playbook-updated">never</span></p>
-<ol id="playbook-steps" class="steps"></ol>
-<button type="button" id="reset-playbook" class="secondary">Reset Playbook</button>
+<details id="playbook" class="hidden">
+<summary>Recorded sign-in steps</summary>
+<p>Last recorded <span id="playbook-updated"></span></p>
+<ol id="playbook-steps"></ol>
+<button type="button" id="reset-playbook">Delete recorded steps</button>
+</details>
 </div>
 </details>
+<footer>DevDogs. Independent of UGA and Duo.</footer>
 </main>
 <script>
 window.__DOGGY_DOOR_SCOPE__ = ${safeScopeJson};
@@ -668,155 +646,212 @@ export const ALERTS_STATE_SCRIPT = `
   }
 `;
 
+export const PORTAL_STATE_SCRIPT = `
+  function portalState(status) {
+    var attempt = status.attempt || {};
+    if (attempt.active) {
+      if (attempt.stage === "connecting_tunnel") {
+        return { kind: "busy", title: "Connecting to VPN" };
+      }
+      if (attempt.stage === "tier3_fallback") {
+        return { kind: "busy", title: "Finish signing in", manual: true };
+      }
+      if (attempt.stage === "tier2_duo_wait" || (attempt.stage === "tier1_password" && attempt.pushSentAt)) {
+        var code = attempt.stage === "tier2_duo_wait" && typeof attempt.duoCode === "string"
+          && /^[0-9]{3,6}$/.test(attempt.duoCode)
+          ? attempt.duoCode : null;
+        return {
+          kind: "busy",
+          title: code ? "Enter in Duo Mobile" : "Check Duo Mobile",
+          duo: true,
+          code: code
+        };
+      }
+      return { kind: "busy", title: "Signing in" };
+    }
+    if (status.connected) {
+      var remaining = Math.floor(status.expiry - Date.now() / 1000);
+      return {
+        kind: "ok",
+        title: "Connected",
+        detail: remaining > 0 ? formatDuration(remaining) + " left" : ""
+      };
+    }
+    if (attempt.error) { return { kind: "bad", title: "Sign-in failed" }; }
+    return { kind: "off", title: "Disconnected" };
+  }
+
+  function formatDuration(seconds) {
+    if (seconds < 60) { return "Less than a minute"; }
+    var hours = Math.floor(seconds / 3600);
+    var mins = Math.floor((seconds % 3600) / 60);
+    return (hours ? hours + " h " : "") + mins + " min";
+  }
+`;
+
 const PAGE_CSS = `
 :root {
   color-scheme: light dark;
-  --bg: #f4f6f9;
-  --card: #ffffff;
-  --text: #1b2330;
-  --muted: #5b6678;
-  --accent: #1d4ed8;
-  --ok: #15803d;
-  --busy: #b45309;
-  --err: #b91c1c;
-  --border: #d9dee7;
+  --paper: #ffffff; --ink: #141615; --soft: #5a605d; --rule: #c9cecb; --field: #f1f3f2;
+  --ok: #0b7a3e; --wait: #9a5b00; --bad: #b3261e; --focus: #0a58ca;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0e1116;
-    --card: #171c24;
-    --text: #e8ecf2;
-    --muted: #9aa5b5;
-    --accent: #6ea8ff;
-    --ok: #4ade80;
-    --busy: #fbbf24;
-    --err: #f87171;
-    --border: #2a3240;
+    --paper: #121413; --ink: #f1f3f1; --soft: #a5aca8; --rule: #3a403d; --field: #1e2220;
+    --ok: #52c787; --wait: #f0b04a; --bad: #ff8a80; --focus: #8ab8ff;
   }
 }
+body { background: var(--paper); color: var(--ink); font: 17px/1.4 "Helvetica Neue", Helvetica, Arial, sans-serif; }
 * { box-sizing: border-box; }
-body {
-  margin: 0;
-  font: 17px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  background: var(--bg);
-  color: var(--text);
-}
+body, h1, h2, p { margin: 0; }
+.hidden, #banner-detail:empty, .code:empty, #return-text:empty { display: none !important; }
 main {
-  max-width: 36rem;
-  margin: 0 auto;
-  padding: 1rem;
-  display: grid;
-  gap: 1rem;
+  --pad: 20px;
+  --key: 96px;
+  max-width: 940px;
+  margin: auto;
+  padding: max(14px, env(safe-area-inset-top)) max(var(--pad), env(safe-area-inset-right))
+    max(28px, env(safe-area-inset-bottom)) max(var(--pad), env(safe-area-inset-left));
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  overflow-wrap: anywhere;
 }
-header h1 { font-size: 1.6rem; margin: 0.5rem 0 0; }
-h2 { font-size: 1.1rem; margin: 0 0 0.5rem; }
-p { margin: 0; }
-.card, .banner {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 1rem;
+header { padding-bottom: 10px; font-weight: 700; }
+.banner {
+  --size: 104px;
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 28px;
+  border-top: 3px solid;
+  padding: 20px 0 24px;
 }
-.banner { border-left: 6px solid var(--muted); display: grid; gap: 0.25rem; }
-.banner.ok { border-left-color: var(--ok); }
-.banner.busy { border-left-color: var(--busy); }
-.banner.off { border-left-color: var(--err); }
-.banner-title { font-size: 1.25rem; font-weight: 700; }
-.muted { color: var(--muted); }
-.label { font-weight: 600; }
-.note { color: var(--busy); font-weight: 600; }
+.banner::before {
+  content: "";
+  box-sizing: border-box;
+  width: var(--size);
+  height: var(--size);
+  flex: none;
+  border: calc(var(--size) * .136) solid;
+}
+.ok::before { color: var(--ok); background: currentColor; }
+.busy::before { color: var(--wait); background: linear-gradient(90deg, currentColor 50%, transparent 50%); }
+.bad::before {
+  color: var(--bad);
+  background: linear-gradient(45deg, transparent 43%, currentColor 43% 57%, transparent 57%),
+    linear-gradient(-45deg, transparent 43%, currentColor 43% 57%, transparent 57%);
+}
+h1 { font-size: clamp(34px, 10.8vw, 42px); line-height: 1.04; letter-spacing: -.025em; text-wrap: balance; }
+h2 { font-size: 21px; margin-bottom: 6px; }
+#banner-detail { margin-top: 10px; font-size: 21px; }
+.with-code h1 { font-size: 30px; }
+.code {
+  margin-top: 14px;
+  font-weight: 700;
+  font-size: min(24vw, 220px);
+  line-height: 1;
+  letter-spacing: -.03em;
+  white-space: nowrap;
+}
+.code, .row, #banner-detail { font-variant-numeric: tabular-nums; }
+.row, .inset, details, #return-card, .msg, #alerts-card, footer { border-top: 1px solid var(--rule); }
 .row {
+  display: grid;
+  grid-template-columns: var(--key) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  min-height: 60px;
+}
+.row strong { font-size: 22px; }
+.row label, .row span, small, footer { color: var(--soft); }
+.box { display: flex; }
+input, select, button, a { color: inherit; font: inherit; border-radius: 0; border: 0; min-height: 48px; }
+input:not([type=checkbox]), select, .box button {
+  background: var(--field);
+  border-bottom: 2px solid;
+  padding: 0 10px;
+  width: 100%;
+  min-width: 0;
+}
+input:not([type=checkbox]) { appearance: none; }
+.box button { flex: none; width: auto; white-space: nowrap; font-size: 15px; }
+button, a {
+  display: flex;
+  align-items: center;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  font-size: 19px;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.primary {
+  background: var(--ink);
+  color: var(--paper);
+  width: 100%;
+  text-decoration: none;
+  min-height: 64px;
+  font-size: 20px;
+  font-weight: 700;
+  padding: 10px 16px;
+}
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; position: relative; }
+button:hover, a:hover { text-decoration: underline 2px; }
+button:disabled { opacity: .55; cursor: wait; }
+.inset, #return-card, .msg, #alerts-card { padding: 14px 0; }
+.warning { font-size: 21px; font-weight: 700; }
+#recording-note { margin-bottom: 14px; }
+.check { display: grid; grid-template-columns: 30px 1fr; gap: 0 12px; align-items: center; font-size: 19px; cursor: pointer; }
+.check input { min-height: 0; width: 30px; height: 30px; accent-color: var(--ink); margin: 0; }
+small { grid-column: 2; font-size: 16px; }
+.error { color: var(--bad); }
+summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  margin-bottom: 0.5rem;
-}
-.row h2 { margin: 0; }
-.stack { display: grid; gap: 0.75rem; }
-.actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.actions > * { flex: 1 1 10rem; }
-.badge {
-  display: inline-block;
-  padding: 0.25rem 0.7rem;
-  border-radius: 999px;
-  background: var(--border);
-  font-size: 0.9rem;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.hidden { display: none !important; }
-.msg { font-weight: 600; }
-.msg.error { color: var(--err); }
-.msg.ok { color: var(--ok); }
-.push, .duo {
-  margin-top: 1rem;
-  display: grid;
-  gap: 0.4rem;
-  justify-items: center;
-  text-align: center;
-  padding: 1rem;
-  border: 2px solid var(--busy);
-  border-radius: 14px;
-}
-.duo { border-style: dashed; border-color: var(--accent); }
-.push-detail { font-weight: 700; font-size: 1.05rem; }
-.push-time { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1.1rem; font-weight: 700; color: var(--busy); }
-.code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: clamp(2.2rem, 11vw, 3rem);
-  font-weight: 700;
-  letter-spacing: 0.3em;
-}
-label { font-weight: 600; margin-top: 0.25rem; }
-input[type="text"], input[type="password"], select {
-  width: 100%;
-  min-height: 3rem;
-  font-size: 1.05rem;
-  padding: 0.6rem 0.8rem;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg);
-  color: var(--text);
-}
-.check {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  min-height: 3rem;
-  font-weight: 400;
-}
-input[type="checkbox"] { width: 1.4rem; height: 1.4rem; flex: 0 0 auto; }
-button, .button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 3rem;
-  padding: 0.6rem 1rem;
-  font: inherit;
-  font-weight: 600;
-  text-decoration: none;
-  border-radius: 10px;
-  border: 1px solid var(--accent);
-  background: var(--accent);
-  color: #ffffff;
-  cursor: pointer;
-}
-button.secondary, .button.secondary {
-  background: transparent;
-  color: var(--accent);
-}
-button:disabled { opacity: 0.6; cursor: wait; }
-details summary {
-  min-height: 3rem;
-  display: flex;
-  align-items: center;
+  min-height: 60px;
+  font-size: 19px;
   font-weight: 700;
   cursor: pointer;
+  list-style: none;
 }
-.steps { padding-left: 1.25rem; margin: 0; display: grid; gap: 0.5rem; }
-.steps code { overflow-wrap: anywhere; font-size: 0.9rem; }
-.steps li > div { color: var(--text); }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: "+"; font-size: 30px; }
+details[open] > summary::after { content: "−"; }
+.options { padding-bottom: 12px; }
+#alerts-card, #playbook { margin-top: 12px; }
+ol { padding-left: 24px; }
+li { margin-bottom: 8px; }
+footer { padding-top: 14px; font-size: 15px; }
+@media (max-width: 350px) {
+  main { --pad: 16px; --key: 80px; }
+  .banner { --size: 84px; }
+  .row label, .row span { font-size: 15px; }
+}
+@media (max-width: 799px) and (min-height: 740px) {
+  .ok, .busy:not(.with-code), .saved { --size: 176px; }
+}
+@media (min-width: 800px) {
+  main { --pad: 32px; --key: 200px; min-height: 0; padding-top: 40px; }
+  .banner {
+    --size: 160px;
+    flex-direction: row;
+    justify-content: flex-start;
+    align-items: flex-end;
+    gap: 48px;
+    padding: 56px 0 40px;
+  }
+  h1 { font-size: clamp(56px, 7.6vw, 72px); }
+  #banner-detail { font-size: 26px; }
+  .with-code::before { display: none; }
+  .with-code h1 { font-size: 32px; }
+  .inset, .options, #return-card, .msg { padding-left: calc(var(--key) + 8px); }
+  .options .msg { padding-left: 0; }
+}
 `;
 
 const PAGE_SCRIPT = `
@@ -826,29 +861,29 @@ const PAGE_SCRIPT = `
   var POLL_ACTIVE_MS = 1500;
   var POLL_IDLE_MS = 10000;
   var SCOPE = window.__DOGGY_DOOR_SCOPE__ || { domain: "", cidrs: [] };
-  var TIER_LABELS = {
-    1: "Tier 1: Non-SAML",
-    2: "Tier 2: Automated Chrome",
-    3: "Tier 3: Remote Browser"
-  };
 
+${PORTAL_STATE_SCRIPT}
   function byId(id) { return document.getElementById(id); }
 
   var el = {
+    showPassword: byId("show-password"),
+    cancelRenewal: byId("cancel-renewal"),
+    cancel: byId("cancel"),
+    different: byId("different"),
+    renew: byId("renew"),
+    more: byId("more"),
+    playbook: byId("playbook"),
     banner: byId("banner"),
     bannerTitle: byId("banner-title"),
     bannerDetail: byId("banner-detail"),
-    portalNote: byId("portal-note"),
     returnCard: byId("return-card"),
     returnText: byId("return-text"),
     returnLink: byId("return-link"),
-    tierBadge: byId("tier-badge"),
-    stage: byId("stage"),
     attemptError: byId("attempt-error"),
     pushCard: byId("push-card"),
     pushAccount: byId("push-account"),
+    requestRow: byId("request-row"),
     pushTime: byId("push-time"),
-    pushHint: byId("push-hint"),
     duoCard: byId("duo-card"),
     duoCode: byId("duo-code"),
     copyDuo: byId("copy-duo"),
@@ -857,12 +892,10 @@ const PAGE_SCRIPT = `
     fallbackSwitch: byId("fallback-switch"),
     recordingNote: byId("recording-note"),
     savedCard: byId("saved-card"),
-    savedAccount: byId("saved-account"),
     savedDuoMode: byId("savedDuoMode"),
     savedPush: byId("saved-push"),
     forgetCreds: byId("forget-creds"),
     savedMessage: byId("saved-message"),
-    loginHeading: byId("login-heading"),
     form: byId("login-form"),
     username: byId("username"),
     password: byId("password"),
@@ -875,20 +908,18 @@ const PAGE_SCRIPT = `
     alertsDetail: byId("alerts-detail"),
     alertsInstall: byId("alerts-install"),
     alertsActions: byId("alerts-actions"),
-    progressCard: byId("progress-card"),
-    actionsCard: byId("actions-card"),
     alertsToggle: byId("alerts-toggle"),
     alertsMessage: byId("alerts-message"),
     reconnect: byId("reconnect"),
     browserLink: byId("browser-link"),
     actionMessage: byId("action-message"),
-    playbookSummary: byId("playbook-summary"),
     playbookUpdated: byId("playbook-updated"),
     playbookSteps: byId("playbook-steps"),
     resetPlaybook: byId("reset-playbook")
   };
 
   var pollTimer = null;
+  var statusRequest = 0;
   var busy = false;
   var currentDuoCode = null;
   var savedDuoModeTouched = false;
@@ -896,9 +927,7 @@ const PAGE_SCRIPT = `
   var vapidPublicKey = null;
   var currentPushSub = null;
   var pushStateKnown = false;
-  var signInUnderway = false;
   var alertsBusy = false;
-  var alertsMovedUp = false;
   var unsavedEndpoint = null;
 
   function isSafeHttpUrl(value) {
@@ -956,26 +985,16 @@ const PAGE_SCRIPT = `
   }
 
   var returnTarget = parseReturnUrl();
-  function showReturnTarget(urlObj, label) {
-    el.returnCard.className = "card stack";
-    el.returnText.textContent = label;
-    el.returnLink.href = urlObj.toString();
-  }
-  if (returnTarget) {
-    showReturnTarget(returnTarget, "After sign-in, you will return to " + returnTarget.host + ".");
-  }
-
-  function formatDuration(totalSeconds) {
-    if (totalSeconds <= 0) { return "expired"; }
-    var hours = Math.floor(totalSeconds / 3600);
-    var mins = Math.floor((totalSeconds % 3600) / 60);
-    if (hours > 0) { return hours + "h " + mins + "m"; }
-    return Math.max(1, mins) + "m";
-  }
-
-  function formatEpochSeconds(seconds) {
-    var date = new Date(seconds * 1000);
-    return isNaN(date.getTime()) ? String(seconds) : date.toLocaleString();
+  var pendingTarget = null;
+  function renderTarget() {
+    var target = returnTarget || pendingTarget;
+    var connected = lastStatus?.connected && !lastStatus.attempt?.active;
+    visible(el.returnCard, target && (connected || returnTarget));
+    if (!target) { return; }
+    el.returnText.textContent = connected ? "" : "After sign-in, you'll return to " + target.host + ".";
+    el.returnLink.href = target.toString();
+    el.returnLink.textContent = "Open " + target.host;
+    visible(el.returnLink, connected);
   }
 
   function formatTimeMs(ms) {
@@ -990,6 +1009,7 @@ const PAGE_SCRIPT = `
   }
 
   function showMessage(node, text, kind) {
+    if (node.textContent === text && node.className === "msg " + kind) { return; }
     if (!text) {
       node.textContent = "";
       node.className = "msg hidden";
@@ -997,12 +1017,6 @@ const PAGE_SCRIPT = `
     }
     node.textContent = text;
     node.className = "msg " + kind;
-  }
-
-  function setBanner(kind, title, detail) {
-    el.banner.className = "banner " + kind;
-    el.bannerTitle.textContent = title;
-    el.bannerDetail.textContent = detail;
   }
 
   function urlBase64ToUint8Array(base64String) {
@@ -1016,9 +1030,9 @@ const PAGE_SCRIPT = `
 
 ${ALERTS_STATE_SCRIPT}
   var ALERTS_TEXT = {
-    on: "This device gets an alert when a blocked HTTPS site needs VPN sign-in.",
-    off: "Get an alert on this device when a blocked HTTPS site needs VPN sign-in.",
-    install: "To get an alert when a blocked HTTPS site needs VPN sign-in, add this page to your Home Screen first.",
+    on: "Alerts are on for this device.",
+    off: "Get an alert when a site needs you to sign in to the VPN.",
+    install: "Add this page to your Home Screen to get alerts.",
     insecure: "Alerts need HTTPS. Open this page at its https:// address.",
     "old-ios": "Alerts need iOS or iPadOS 16.4 or later.",
     unsupported: "This browser does not support alerts. Open this page in another browser.",
@@ -1044,29 +1058,16 @@ ${ALERTS_STATE_SCRIPT}
 
   function renderAlerts() {
     if (!vapidPublicKey || !pushStateKnown) {
-      el.alertsCard.className = "card hidden";
+      visible(el.alertsCard, false);
       return;
     }
     var state = currentAlertsState();
     el.alertsDetail.textContent = ALERTS_TEXT[state];
-    el.alertsInstall.className = state === "install" ? "steps" : "steps hidden";
-    el.alertsActions.className = state === "on" || state === "off" ? "actions" : "actions hidden";
-    el.alertsToggle.textContent = state === "on" ? "Disable Browser Alerts" : "Enable Browser Alerts";
+    visible(el.alertsInstall, state === "install");
+    visible(el.alertsActions, state === "on" || state === "off");
+    el.alertsToggle.textContent = state === "on" ? "Turn off alerts" : "Turn on alerts";
 
-    // Offer alerts near the top while the user waits for Duo or is connected.
-    // The card moves at most once per page load and never while the user is
-    // typing, so nothing shifts under a finger. A later poll retries the move.
-    var offer = signInUnderway && (state === "off" || state === "install");
-    if (offer && !alertsMovedUp && !alertsBusy && !userIsEditing()) {
-      alertsMovedUp = true;
-      el.alertsCard.parentNode.insertBefore(el.alertsCard, el.progressCard.nextElementSibling);
-    }
-    el.alertsCard.className = "card";
-  }
-
-  function userIsEditing() {
-    var active = document.activeElement;
-    return Boolean(active) && (/^(INPUT|SELECT)$/.test(active.tagName) || el.alertsCard.contains(active));
+    visible(el.alertsCard, true);
   }
 
   function syncPushState() {
@@ -1091,116 +1092,135 @@ ${ALERTS_STATE_SCRIPT}
         if (!data || !data.target || !data.target.host) { return; }
         var host = String(data.target.host);
         if (!hostInAllowedScope(host)) { return; }
-        var urlObj = new URL("https://" + host + "/");
-        showReturnTarget(
-          urlObj,
-          "Your device tried to open " + host + " at " + formatTimeMs(data.target.seenAt) + "."
-        );
+        pendingTarget = new URL("https://" + host + "/");
+        renderTarget();
       })
       .catch(function () {});
   }
 
+  function visible(node, show) {
+    node.classList.toggle("hidden", !show);
+  }
+
+  function renderBanner(state) {
+    el.banner.className = "banner " + state.kind + (state.code ? " with-code" : "");
+    // Polls with unchanged text should not repeat a screen reader announcement.
+    if (el.bannerTitle.textContent !== state.title) { el.bannerTitle.textContent = state.title; }
+    var detail = state.detail || "";
+    if (el.bannerDetail.textContent !== detail) { el.bannerDetail.textContent = detail; }
+    if (currentDuoCode !== (state.code || null)) {
+      currentDuoCode = state.code || null;
+      var code = currentDuoCode || "";
+      el.duoCode.textContent = code.length === 6 ? code.slice(0, 3) + " " + code.slice(3) : code;
+      el.duoCode.setAttribute("aria-label", code.split("").join(" "));
+      el.copyDuo.textContent = "Copy code";
+    }
+    visible(el.pushCard, state.duo);
+    visible(el.duoCard, state.code);
+    visible(el.fallbackCard, state.manual);
+  }
+
+  var lastStatus = null;
+  var renewing = false;
+  var enteringPassword = false;
+
+  function renderForms() {
+    if (!lastStatus) { return; }
+    var saved = lastStatus.savedCredentials || {};
+    var active = lastStatus.attempt?.active;
+    var signIn = !active && (!lastStatus.connected || renewing);
+    var useSaved = saved.saved && !enteringPassword;
+    visible(el.savedCard, signIn && useSaved);
+    visible(el.form, signIn && !useSaved);
+    visible(el.cancel, renewing || saved.saved);
+    el.cancel.textContent = renewing ? "Cancel" : "Use saved account";
+    visible(el.cancelRenewal, renewing && useSaved);
+    visible(el.renew, lastStatus.connected && !active && !renewing);
+    visible(el.forgetCreds, saved.saved && !active);
+    visible(el.saveCredsRow, saved.enabled);
+    if (!saved.enabled) { el.saveCredentials.checked = false; }
+    el.banner.classList.toggle("saved", Boolean(signIn && useSaved));
+    el.savedPush.textContent = saved.username ? "Sign in as " + saved.username : "Use saved password";
+    if (!savedDuoModeTouched && saved.duoMode) { el.savedDuoMode.value = saved.duoMode; }
+  }
+
+  function showPassword(show) {
+    el.password.type = show ? "text" : "password";
+    el.showPassword.textContent = show ? "Hide" : "Show";
+    el.showPassword.setAttribute("aria-label", el.showPassword.textContent + " password");
+  }
+
+  function resetForm() {
+    renewing = false;
+    enteringPassword = false;
+    el.password.value = "";
+    el.saveCredentials.checked = false;
+    showPassword(false);
+    showMessage(el.formMessage, "", "");
+  }
+
+  el.showPassword.addEventListener("click", function () { showPassword(el.password.type === "password"); });
+  el.renew.addEventListener("click", function () {
+    renewing = true;
+    el.more.open = false;
+    renderForms();
+    (el.form.classList.contains("hidden") ? el.savedPush : el.username).focus();
+  });
+  el.different.addEventListener("click", function () {
+    enteringPassword = true;
+    renderForms();
+    el.username.focus();
+  });
+  function cancelSignIn() {
+    resetForm();
+    renderForms();
+    if (lastStatus.connected) { el.more.querySelector("summary").focus(); }
+    else { el.savedPush.focus(); }
+  }
+  el.cancelRenewal.addEventListener("click", cancelSignIn);
+  el.cancel.addEventListener("click", cancelSignIn);
+
   function renderStatus(status) {
     var attempt = status.attempt || {};
-    var saved = status.savedCredentials || {};
     var push = status.webPush || {};
-
+    var state = portalState(status);
+    var hasBrowser = isSafeHttpUrl(status.browserUrl);
+    if (state.manual && !hasBrowser) {
+      state.detail = "Ask the gateway administrator for the remote browser link.";
+    }
+    if ((attempt.active && !lastStatus?.attempt?.active) || (lastStatus && status.connected !== lastStatus.connected)) {
+      resetForm();
+      showMessage(el.actionMessage, "", "");
+      showMessage(el.savedMessage, "", "");
+    }
+    lastStatus = status;
     vapidPublicKey = push.enabled && push.publicKey ? push.publicKey : null;
-    signInUnderway = Boolean(status.connected || attempt.active);
     renderAlerts();
+    renderBanner(state);
+    renderForms();
+    showMessage(el.attemptError, !attempt.active && attempt.error
+      ? (status.connected ? "Sign-in failed. " : "") + attempt.error : "", "error");
 
-    if (status.connected) {
-      var detail = "Session expiry unknown";
-      var kind = "ok";
-      if (status.expiry) {
-        var remaining = Math.floor(status.expiry - Date.now() / 1000);
-        detail = "Expires in " + formatDuration(remaining) + " (" + formatEpochSeconds(status.expiry) + ")";
-        if (remaining <= 1800) { kind = "busy"; }
-      }
-      if (status.method) { detail += " via " + status.method; }
-      setBanner(kind, "Connected", detail);
-      if (returnTarget && !redirectedToNext && !attempt.active) {
-        redirectedToNext = true;
-        el.returnText.textContent = "Connected. Returning to " + returnTarget.host + "...";
-        setTimeout(function () { window.location.assign(returnTarget.toString()); }, 1200);
-      }
-    } else if (attempt.active) {
-      setBanner("busy", "Signing in", attempt.message || "Working on the sign-in.");
-    } else {
-      setBanner("off", "Disconnected", attempt.error ? "Last attempt failed." : "No active session.");
-      refreshPendingTarget();
+    if (status.connected && !attempt.active && returnTarget && !redirectedToNext) {
+      redirectedToNext = true;
+      setTimeout(function () { window.location.assign(returnTarget.toString()); }, 1200);
     }
+    if (!status.connected && !attempt.active) { refreshPendingTarget(); }
+    renderTarget();
 
-    if (!status.connected && status.captivePortalActive) {
-      el.portalNote.textContent = "Captive portal active for VPN routes.";
-      el.portalNote.className = "muted";
-    } else {
-      el.portalNote.textContent = "";
-      el.portalNote.className = "muted hidden";
-    }
-
-    if (attempt.tier) {
-      el.tierBadge.textContent = TIER_LABELS[attempt.tier] || ("Tier " + attempt.tier);
-      el.tierBadge.className = "badge";
-    } else {
-      el.tierBadge.className = "badge hidden";
-    }
-
-    el.stage.textContent = attempt.message || (attempt.active ? "Starting." : "No sign-in in progress.");
-    showMessage(el.attemptError, attempt.error || "", "error");
-
-    if (attempt.active && attempt.pushSentAt) {
-      el.pushAccount.textContent = attempt.username ? ("Account: " + attempt.username) : "Account: saved credentials";
-      el.pushTime.textContent = "Requested at " + formatTimeMs(attempt.pushSentAt);
-      el.pushCard.className = "push";
-    } else {
-      el.pushAccount.textContent = "";
-      el.pushTime.textContent = "";
-      el.pushCard.className = "push hidden";
-    }
-
-    el.pushHint.textContent = attempt.duoCode
-      ? "Verify this request matches, then enter the code below in Duo Mobile."
-      : "Verify this request matches before approving on your phone.";
-
-    if (attempt.duoCode) {
-      currentDuoCode = String(attempt.duoCode);
-      el.duoCode.textContent = currentDuoCode;
-      el.duoCard.className = "duo";
-    } else {
-      currentDuoCode = null;
-      el.duoCode.textContent = "";
-      el.duoCard.className = "duo hidden";
-    }
-
-    if (saved.saved) {
-      el.savedCard.className = "card";
-      el.savedAccount.textContent = "Saved account: " + (saved.username || "configured");
-      if (!savedDuoModeTouched && saved.duoMode) { el.savedDuoMode.value = saved.duoMode; }
-      el.savedPush.textContent = status.connected
-        ? "Renew Session (Send Duo Push)"
-        : "Send Duo Push & Connect";
-      el.loginHeading.textContent = "Sign in with different credentials";
-    } else {
-      el.savedCard.className = "card hidden";
-      el.savedAccount.textContent = "";
-      el.loginHeading.textContent = "Sign in";
-    }
-    el.saveCredsRow.className = saved.enabled !== false ? "check" : "check hidden";
-
-    var browserUrl = status.browserUrl || "";
-    var hasBrowser = isSafeHttpUrl(browserUrl);
+    el.pushAccount.textContent = state.duo ? attempt.username || "Saved account" : "";
+    visible(el.requestRow, attempt.pushSentAt);
+    el.pushTime.textContent = state.duo && attempt.pushSentAt ? formatTimeMs(attempt.pushSentAt) : "";
     if (hasBrowser) {
-      el.fallbackOpen.href = browserUrl;
-      el.browserLink.href = browserUrl;
+      el.fallbackOpen.href = status.browserUrl;
+      el.browserLink.href = status.browserUrl;
     }
-
-    var showFallback = Boolean(attempt.active && hasBrowser);
-    el.fallbackCard.className = showFallback ? "stack" : "stack hidden";
-    el.fallbackSwitch.className = (attempt.active && attempt.tier === 2) ? "secondary" : "secondary hidden";
-    el.recordingNote.className = attempt.recording ? "note" : "note hidden";
-    el.browserLink.className = hasBrowser ? "button secondary" : "button secondary hidden";
-
+    visible(el.fallbackOpen, hasBrowser);
+    visible(el.recordingNote, attempt.recording);
+    visible(el.browserLink, hasBrowser && !state.manual);
+    visible(el.fallbackSwitch, attempt.active && attempt.tier === 2 && hasBrowser && attempt.stage !== "connecting_tunnel");
+    visible(el.reconnect, !attempt.active);
+    visible(el.more, !state.manual && (!attempt.active || hasBrowser || vapidPublicKey || status.playbook?.exists));
     renderPlaybook(status.playbook || {});
   }
 
@@ -1218,9 +1238,7 @@ ${ALERTS_STATE_SCRIPT}
 
   function renderPlaybook(playbook) {
     var steps = Array.isArray(playbook.steps) ? playbook.steps : [];
-    el.playbookSummary.textContent = playbook.exists
-      ? "Playbook saved with " + (playbook.stepCount || steps.length) + " step(s)."
-      : "No playbook learned yet.";
+    visible(el.playbook, playbook.exists);
     el.playbookUpdated.textContent = formatIso(playbook.updatedAt);
 
     while (el.playbookSteps.firstChild) {
@@ -1228,10 +1246,10 @@ ${ALERTS_STATE_SCRIPT}
     }
     steps.forEach(function (step) {
       var item = document.createElement("li");
-      appendField(item, "urlMatch", step.urlMatch);
-      appendField(item, "action", step.action);
-      appendField(item, "selector", step.selector);
-      appendField(item, "valueRef", step.valueRef);
+      appendField(item, "Page", step.urlMatch);
+      appendField(item, "Action", step.action);
+      appendField(item, "Element", step.selector);
+      appendField(item, "Field", step.valueRef);
       el.playbookSteps.appendChild(item);
     });
   }
@@ -1242,6 +1260,8 @@ ${ALERTS_STATE_SCRIPT}
   }
 
   function refresh() {
+    var request = ++statusRequest;
+    if (pollTimer !== null) { clearTimeout(pollTimer); }
     pollTimer = null;
     return fetch("/api/status", { cache: "no-store", headers: { Accept: "application/json" } })
       .then(function (response) {
@@ -1249,11 +1269,14 @@ ${ALERTS_STATE_SCRIPT}
         return response.json();
       })
       .then(function (status) {
+        if (request !== statusRequest) { return; }
         renderStatus(status);
         schedule(status.attempt && status.attempt.active ? POLL_ACTIVE_MS : POLL_IDLE_MS);
       })
       .catch(function () {
-        setBanner("off", "Status unavailable", "Retrying. The gateway may be restarting.");
+        if (request !== statusRequest) { return; }
+        renderBanner({ kind: "bad", title: "VPN status unavailable", detail: "Trying again in 10 seconds." });
+        visible(el.returnCard, false);
         schedule(POLL_IDLE_MS);
       });
   }
@@ -1275,6 +1298,10 @@ ${ALERTS_STATE_SCRIPT}
   function setBusy(value) {
     busy = value;
     el.submit.disabled = value;
+    el.cancel.disabled = value;
+    el.cancelRenewal.disabled = value;
+    el.forgetCreds.disabled = value;
+    el.different.disabled = value;
     el.savedPush.disabled = value;
   }
 
@@ -1352,9 +1379,7 @@ ${ALERTS_STATE_SCRIPT}
     postJson("/api/login", { useSaved: true, duoMode: mode })
       .then(function (result) {
         if (result.httpOk && result.body && result.body.ok) {
-          showMessage(el.savedMessage, mode === "verified_push"
-            ? "Sign-in started. Your code appears above when Duo shows it."
-            : "Duo push requested. Confirm the time above on your phone.", "ok");
+          el.more.open = false;
         } else {
           var error = (result.body && result.body.error) || ("Request failed with status " + result.status + ".");
           showMessage(el.savedMessage, error, "error");
@@ -1364,21 +1389,20 @@ ${ALERTS_STATE_SCRIPT}
         showMessage(el.savedMessage, "Could not reach the gateway.", "error");
       })
       .then(function () {
-        setBusy(false);
-        return refresh();
+        return refresh().finally(function () { setBusy(false); });
       });
   });
 
   el.forgetCreds.addEventListener("click", function () {
-    if (!window.confirm("Remove saved credentials from this gateway?")) { return; }
+    if (!window.confirm("Remove the saved password for everyone who uses this gateway?")) { return; }
     showMessage(el.savedMessage, "", "");
     postJson("/api/credentials/forget", {})
       .then(function (result) {
         if (result.httpOk && result.body && result.body.ok) {
-          showMessage(el.savedMessage, "Saved credentials removed.", "ok");
+          showMessage(el.savedMessage, "Saved password removed.", "ok");
         } else {
           var error = (result.body && result.body.error) || ("status " + result.status);
-          showMessage(el.savedMessage, "Could not remove saved credentials: " + error, "error");
+          showMessage(el.savedMessage, "Could not remove the saved password: " + error, "error");
         }
       })
       .catch(function () {
@@ -1390,7 +1414,7 @@ ${ALERTS_STATE_SCRIPT}
   el.form.addEventListener("submit", function (event) {
     event.preventDefault();
     if (busy) { return; }
-    // Closes the phone keyboard and lets the alerts card move up.
+    // Close the phone keyboard before the Duo prompt appears.
     if (document.activeElement) { document.activeElement.blur(); }
 
     var body = {
@@ -1400,13 +1424,14 @@ ${ALERTS_STATE_SCRIPT}
       duoMode: el.duoMode.value
     };
 
+    showPassword(false);
     setBusy(true);
     showMessage(el.formMessage, "", "");
     postJson("/api/login", body)
       .then(function (result) {
         el.password.value = "";
         if (result.httpOk && result.body && result.body.ok) {
-          showMessage(el.formMessage, "Sign-in started. Progress appears below.", "ok");
+          el.more.open = false;
         } else {
           var error = (result.body && result.body.error) || ("Request failed with status " + result.status + ".");
           showMessage(el.formMessage, error, "error");
@@ -1417,17 +1442,16 @@ ${ALERTS_STATE_SCRIPT}
         showMessage(el.formMessage, "Could not reach the gateway.", "error");
       })
       .then(function () {
-        setBusy(false);
-        return refresh();
+        return refresh().finally(function () { setBusy(false); });
       });
   });
 
-  function runAction(path, failurePrefix) {
+  function runAction(path, failurePrefix, success) {
     showMessage(el.actionMessage, "", "");
     return postJson(path, {})
       .then(function (result) {
         if (result.httpOk && result.body && result.body.ok) {
-          showMessage(el.actionMessage, "Done.", "ok");
+          showMessage(el.actionMessage, success, "ok");
         } else {
           var error = (result.body && result.body.error) || ("status " + result.status);
           showMessage(el.actionMessage, failurePrefix + ": " + error, "error");
@@ -1440,16 +1464,16 @@ ${ALERTS_STATE_SCRIPT}
   }
 
   el.reconnect.addEventListener("click", function () {
-    runAction("/api/reconnect", "Reconnect failed");
+    runAction("/api/reconnect", "Reconnect failed", "Requested a VPN session check.");
   });
 
   el.fallbackSwitch.addEventListener("click", function () {
-    runAction("/api/fallback", "Switch failed");
+    runAction("/api/fallback", "Switch failed", "");
   });
 
   el.resetPlaybook.addEventListener("click", function () {
-    if (!window.confirm("Reset the learned SAML playbook?")) { return; }
-    runAction("/api/playbook/reset", "Reset failed");
+    if (!window.confirm("Delete the recorded sign-in steps?")) { return; }
+    runAction("/api/playbook/reset", "Could not delete recorded steps", "Recorded steps deleted.");
   });
 
   function copyWithTextarea(text) {

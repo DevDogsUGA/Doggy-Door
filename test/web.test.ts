@@ -1,7 +1,7 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext, Script } from "node:vm";
-import { ALERTS_STATE_SCRIPT, startWebServer } from "../src/web.ts";
+import { ALERTS_STATE_SCRIPT, PORTAL_STATE_SCRIPT, startWebServer } from "../src/web.ts";
 import type {
   ActionResult,
   LoginRequest,
@@ -152,7 +152,77 @@ describe("alerts card state", () => {
   }
 });
 
+describe("portal status", () => {
+  function check(status: VpnStatus, title: string, code?: string) {
+    const context = { status };
+    assert.equal(runInNewContext(`${PORTAL_STATE_SCRIPT}; portalState(status).title`, context), title);
+    assert.equal(runInNewContext(`${PORTAL_STATE_SCRIPT}; portalState(status).code || undefined`, context), code);
+  }
+
+  it("shows a new Duo request during renewal and clears the code when the tunnel starts", () => {
+    const status = makeStatus();
+    status.attempt.active = true;
+    status.attempt.stage = "tier2_duo_wait";
+    status.attempt.duoCode = "001234";
+    check(status, "Enter in Duo Mobile", "001234");
+    status.attempt.stage = "connecting_tunnel";
+    check(status, "Connecting to VPN");
+    status.attempt.active = false;
+    status.attempt.stage = "tier2_duo_wait";
+    check(status, "Connected");
+  });
+
+  it("only prompts for a direct push while a request is outstanding", () => {
+    const status = makeStatus();
+    status.connected = false;
+    status.attempt.active = true;
+    status.attempt.stage = "tier1_password";
+    status.attempt.pushSentAt = Date.now();
+    check(status, "Check Duo Mobile");
+    status.attempt.pushSentAt = null;
+    check(status, "Signing in");
+  });
+
+  it("shows short codes and ignores malformed ones", () => {
+    const status = makeStatus();
+    status.attempt.active = true;
+    status.attempt.stage = "tier2_duo_wait";
+    status.attempt.duoCode = "078";
+    check(status, "Enter in Duo Mobile", "078");
+    status.attempt.duoCode = "7849abc";
+    check(status, "Check Duo Mobile");
+  });
+
+  it("distinguishes manual sign-in, an error, and an idle portal", () => {
+    const status = makeStatus();
+    status.connected = false;
+    check(status, "Disconnected");
+    status.attempt.active = true;
+    status.attempt.stage = "tier3_fallback";
+    check(status, "Finish signing in");
+    status.attempt.active = false;
+    status.attempt.error = "Timed out";
+    check(status, "Sign-in failed");
+  });
+});
+
 describe("page script", () => {
+  it("uses Doggy Door in the portal, installed app and notifications by default", async () => {
+    const handle = await startWebServer({ controller: createMockController().controller, port: 0 });
+    try {
+      const base = `http://127.0.0.1:${handle.port}`;
+      const html = await (await fetch(base)).text();
+      assert.match(html, /<header>Doggy Door<\/header>/);
+      assert.match(html, /apple-mobile-web-app-title" content="Doggy Door"/);
+      const manifest = await (await fetch(base + "/manifest.webmanifest")).json();
+      assert.equal(manifest.name, "Doggy Door");
+      assert.equal(manifest.short_name, "Doggy Door");
+      assert.match(await (await fetch(base + "/sw.js")).text(), /var TITLE = "Doggy Door"/);
+    } finally {
+      await handle.close();
+    }
+  });
+
   it("parses and keeps an unusual title escaped", async () => {
     const mock = createMockController();
     const handle = await startWebServer({
@@ -186,7 +256,7 @@ describe("web server", () => {
       controller: mock.controller,
       host: "127.0.0.1",
       port: 0,
-      title: "Doggy-Door Test",
+      title: "Doggy Door Test",
     });
     base = `http://127.0.0.1:${handle.port}`;
     close = handle.close;
@@ -212,7 +282,7 @@ describe("web server", () => {
     );
     assert.match(html, /autocomplete="username"/);
     assert.match(html, /autocomplete="current-password"/);
-    assert.match(html, /<title>Doggy-Door Test<\/title>/);
+    assert.match(html, /<title>Doggy Door Test<\/title>/);
     assert.match(html, /action="\/api\/login"/);
     assert.match(html, /id="push-card"/);
     assert.match(html, /id="saved-card"/);
@@ -501,15 +571,15 @@ describe("web server", () => {
       await dispatch("push", payload === undefined ? { data: null } : { data: { json: () => payload } });
       assert.equal(shown.length, before + 1, "every push must show an alert");
       const last = shown.at(-1)!;
-      assert.equal(last.title, "Doggy-Door Test: sign-in needed");
+      assert.equal(last.title, "Doggy Door Test: sign-in needed");
       assert.equal(JSON.stringify(last.options).includes("evil"), false);
       return last.options.body;
     };
 
-    const generic = "VPN sign-in required. Tap to open Doggy-Door Test.";
+    const generic = "VPN sign-in required. Tap to open Doggy Door Test.";
     assert.equal(
       await push({ title: "evil", body: "evil", url: "https://evil.example/", host: "athena.uga.edu" }),
-      "Sign in to reach athena.uga.edu. Tap to open Doggy-Door Test.",
+      "Sign in to reach athena.uga.edu. Tap to open Doggy Door Test.",
     );
     for (const host of [
       "evil.example.com",
