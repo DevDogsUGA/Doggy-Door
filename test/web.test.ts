@@ -2,31 +2,12 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext, Script } from "node:vm";
 import { ALERTS_STATE_SCRIPT, PORTAL_STATE_SCRIPT, startWebServer } from "../src/web.ts";
-import type {
-  ActionResult,
-  LoginRequest,
-  VpnStatus,
-  WebController,
-} from "../src/types.ts";
-
-interface MockCalls {
-  login: LoginRequest[];
-  fallback: number;
-  reconnect: number;
-  resetPlaybook: number;
-  forgetCredentials: number;
-}
+import type { ActionResult, VpnStatus, WebController } from "../src/types.ts";
 
 interface MockController {
   controller: WebController;
-  calls: MockCalls;
-  results: {
-    login: ActionResult;
-    fallback: ActionResult;
-    reconnect: ActionResult;
-    resetPlaybook: ActionResult;
-    forgetCredentials: ActionResult;
-  };
+  calls: string[];
+  result: ActionResult;
 }
 
 function makeStatus(): VpnStatus {
@@ -36,91 +17,44 @@ function makeStatus(): VpnStatus {
     method: "saml",
     attempt: {
       active: false,
+      automatic: false,
       tier: null,
       stage: "idle",
-      message: "",
       username: null,
       pushSentAt: null,
       duoCode: null,
       error: null,
       startedAt: null,
-      browserUrl: "https://browser.example.test/",
       recording: false,
     },
-    playbook: {
-      exists: true,
-      stepCount: 1,
-      updatedAt: "2026-12-17T12:00:00.000Z",
-      steps: [
-        {
-          urlMatch: "login.example.test",
-          action: "fill",
-          selector: "#user",
-          valueRef: "$MYID",
-        },
-      ],
-    },
-    savedCredentials: {
-      enabled: true,
-      saved: true,
-      username: "myid",
-      duoMode: "push",
-      updatedAt: "2026-12-25T12:00:00.000Z",
-    },
+    pause: { reason: null, waitUntil: null, ignoredAt: [] },
+    signIn: "ready",
     captivePortalActive: false,
-    webPush: {
-      enabled: true,
-      publicKey: "BTestPublicKey",
-    },
     browserUrl: "https://browser.example.test/",
   };
 }
 
 function createMockController(): MockController {
-  const calls: MockCalls = {
-    login: [],
-    fallback: 0,
-    reconnect: 0,
-    resetPlaybook: 0,
-    forgetCredentials: 0,
-  };
-  const results: MockController["results"] = {
-    login: { ok: true },
-    fallback: { ok: true },
-    reconnect: { ok: true },
-    resetPlaybook: { ok: true },
-    forgetCredentials: { ok: true },
-  };
   const status = makeStatus();
-  const controller: WebController = {
-    getStatus: () => status,
-    startLogin: (req) => {
-      calls.login.push(req);
-      return results.login;
-    },
-    triggerFallback: () => {
-      calls.fallback += 1;
-      return results.fallback;
-    },
-    triggerReconnect: () => {
-      calls.reconnect += 1;
-      return results.reconnect;
-    },
-    resetPlaybook: () => {
-      calls.resetPlaybook += 1;
-      return results.resetPlaybook;
-    },
-    forgetCredentials: async () => {
-      calls.forgetCredentials += 1;
-      return results.forgetCredentials;
-    },
-    getPendingTarget: (peerIp) =>
-      peerIp === "100.64.0.7" ? { host: "athena.uga.edu", port: 443, seenAt: 1_800_000_000_000 } : null,
-    subscribePush: async () => ({ ok: true }),
-    unsubscribePush: async () => ({ ok: true }),
-    getAllowedReturnScope: () => ({ domain: "uga.edu", cidrs: ["128.192.0.0/16"] }),
+  const calls: string[] = [];
+  const act = (name: string) => (): ActionResult => {
+    calls.push(name);
+    return mock.result;
   };
-  return { controller, calls, results };
+  const mock: MockController = {
+    calls,
+    result: { ok: true },
+    controller: {
+      getStatus: async () => status,
+      useRemoteBrowser: async () => act("fallback")(),
+      cancelSignIn: async () => act("cancel")(),
+      triggerReconnect: act("reconnect"),
+      getPendingTarget: (peerIp) =>
+        peerIp === "100.64.0.7" ? { host: "athena.uga.edu", port: 443, seenAt: 1_800_000_000_000 } : null,
+      getAllowedReturnScope: () => ({ domain: "uga.edu", cidrs: ["128.192.0.0/16"] }),
+    },
+  };
+  return mock;
 }
 
 describe("alerts card state", () => {
@@ -206,6 +140,39 @@ describe("portal status", () => {
     status.attempt.error = "Timed out";
     check(status, "Sign-in failed");
   });
+
+  it("explains why automatic sign-in waits, with the times of the ignored requests", () => {
+    const detail = (status: VpnStatus): string =>
+      runInNewContext(`${PORTAL_STATE_SCRIPT}; portalState(status).detail`, { status }) as string;
+    const clock = (ms: number): string => runInNewContext(`${PORTAL_STATE_SCRIPT}; formatClock(ms)`, { ms }) as string;
+    const status = makeStatus();
+    status.connected = false;
+    const first = Date.now() - 60_000;
+    status.pause = { reason: null, waitUntil: first + 600_000, ignoredAt: [first] };
+    check(status, "Sign-in failed");
+    assert.ok(detail(status).includes(clock(first)) && detail(status).includes(clock(first + 600_000)));
+
+    const second = Date.UTC(2026, 11, 1, 17);
+    status.pause = { reason: "ignored", waitUntil: null, ignoredAt: [first, second] };
+    check(status, "Automatic sign-in paused");
+    assert.ok(detail(status).includes(clock(first)) && detail(status).includes(clock(second)));
+    assert.match(clock(second), /Dec 1/, "an older request shows its date");
+    status.pause = { reason: "ignored", waitUntil: null, ignoredAt: [] };
+    assert.equal(detail(status), "Sign in to turn it back on.");
+
+    status.pause = { reason: "password", waitUntil: null, ignoredAt: [] };
+    check(status, "Password rejected");
+  });
+
+  it("says when nobody can sign in", () => {
+    const status = makeStatus();
+    status.signIn = "offline";
+    check(status, "Connected");
+    status.connected = false;
+    check(status, "Sign-in is unavailable");
+    status.signIn = "no-login-page";
+    check(status, "Sign-in is unavailable");
+  });
 });
 
 describe("page script", () => {
@@ -285,7 +252,8 @@ describe("web server", () => {
     assert.match(html, /autocomplete="username"/);
     assert.match(html, /autocomplete="current-password"/);
     assert.match(html, /<title>Doggy Door Test<\/title>/);
-    assert.match(html, /action="\/api\/login"/);
+    assert.match(html, /action="\/reauth\/login"/);
+    assert.doesNotMatch(html, /on this gateway/);
     assert.match(html, /id="push-card"/);
     assert.match(html, /id="saved-card"/);
     assert.match(html, /id="saveCredentials"/);
@@ -302,211 +270,45 @@ describe("web server", () => {
     assert.equal(response.headers.get("cache-control"), "no-store");
   });
 
-  it("starts a login from a JSON body with saveCredentials and returns 202", async () => {
-    mock.calls.login.length = 0;
-    const response = await fetch(`${base}/api/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        username: " myid ",
-        password: "secret",
-        saveCredentials: true,
-        duoMode: "verified_push",
-      }),
-    });
-
-    assert.equal(response.status, 202);
-    assert.deepEqual(await response.json(), { ok: true });
-    assert.deepEqual(mock.calls.login, [
-      { username: "myid", password: "secret", saveCredentials: true, duoMode: "verified_push" },
-    ]);
-  });
-
-  it("starts a login with saved credentials without requiring username or password", async () => {
-    mock.calls.login.length = 0;
-    const response = await fetch(`${base}/api/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ useSaved: true, duoMode: "push" }),
-    });
-
-    assert.equal(response.status, 202);
-    assert.deepEqual(await response.json(), { ok: true });
-    assert.deepEqual(mock.calls.login, [{ useSaved: true, duoMode: "push" }]);
-  });
-
-  it("rejects a JSON login with no password and does not call startLogin", async () => {
-    mock.calls.login.length = 0;
-    const response = await fetch(`${base}/api/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: "myid" }),
-    });
-
-    assert.equal(response.status, 400);
-    const body = (await response.json()) as { ok: boolean; error: string };
-    assert.equal(body.ok, false);
-    assert.equal(mock.calls.login.length, 0);
-  });
-
-  it("rejects an unknown duoMode and does not call startLogin", async () => {
-    mock.calls.login.length = 0;
-    const response = await fetch(`${base}/api/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: "myid", password: "pw", duoMode: "carrier-pigeon" }),
-    });
-
-    assert.equal(response.status, 400);
-    assert.equal(mock.calls.login.length, 0);
-  });
-
-  it("accepts a form-urlencoded login and reads saveCredentials and duoMode", async () => {
-    mock.calls.login.length = 0;
-    const form = new URLSearchParams({
-      username: "myid",
-      password: "pw",
-      saveCredentials: "on",
-      duoMode: "verified_push",
-    });
-    const response = await fetch(`${base}/api/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: form,
-    });
-
-    assert.equal(response.status, 202);
-    assert.deepEqual(mock.calls.login, [
-      { username: "myid", password: "pw", saveCredentials: true, duoMode: "verified_push" },
-    ]);
-  });
-
-  it("treats unchecked form checkboxes as false", async () => {
-    mock.calls.login.length = 0;
-    const form = new URLSearchParams({ username: "myid", password: "pw" });
-    const response = await fetch(`${base}/api/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: form,
-    });
-
-    assert.equal(response.status, 202);
-    assert.deepEqual(mock.calls.login, [
-      { username: "myid", password: "pw", saveCredentials: false },
-    ]);
-  });
-
-  it("returns 409 with the controller error when startLogin fails", async () => {
-    mock.calls.login.length = 0;
-    mock.results.login = { ok: false, error: "Attempt already running" };
-    try {
-      const response = await fetch(`${base}/api/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: "myid", password: "pw" }),
-      });
-
-      assert.equal(response.status, 409);
-      assert.deepEqual(await response.json(), {
-        ok: false,
-        error: "Attempt already running",
-      });
-      assert.equal(mock.calls.login.length, 1);
-    } finally {
-      mock.results.login = { ok: true };
+  it("passes the remote browser, cancel and reconnect actions on", async () => {
+    const act = (name: string, type = "application/json") =>
+      fetch(`${base}/api/${name}`, { method: "POST", headers: { "Content-Type": type }, body: "{}" });
+    for (const name of ["fallback", "cancel", "reconnect"]) {
+      mock.calls.length = 0;
+      mock.result = { ok: true };
+      assert.equal((await act(name)).status, 200);
+      mock.result = { ok: false, error: "No sign-in is running." };
+      const refused = await act(name);
+      assert.equal(refused.status, 409);
+      assert.deepEqual(await refused.json(), { ok: false, error: "No sign-in is running." });
+      assert.deepEqual(mock.calls, [name, name]);
+      assert.equal((await act(name, "text/plain")).status, 415, "another origin could send plain text");
+      assert.equal(mock.calls.length, 2);
     }
   });
 
-  it("returns 413 when the login body exceeds 16 KB", async () => {
-    mock.calls.login.length = 0;
-    const oversized = JSON.stringify({ username: "myid", password: "x".repeat(17 * 1024) });
-    const response = await fetch(`${base}/api/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: oversized,
-    });
-
-    assert.equal(response.status, 413);
-    assert.equal(mock.calls.login.length, 0);
-  });
-
-  it("calls forgetCredentials from POST /api/credentials/forget", async () => {
-    mock.calls.forgetCredentials = 0;
-    const response = await fetch(`${base}/api/credentials/forget`, { method: "POST" });
-
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { ok: true });
-    assert.equal(mock.calls.forgetCredentials, 1);
-  });
-
-  it("calls triggerFallback from POST /api/fallback", async () => {
-    mock.calls.fallback = 0;
-    const response = await fetch(`${base}/api/fallback`, { method: "POST" });
-
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { ok: true });
-    assert.equal(mock.calls.fallback, 1);
-  });
-
-  it("returns 409 when the fallback cannot start", async () => {
-    mock.calls.fallback = 0;
-    mock.results.fallback = { ok: false, error: "No attempt is running" };
-    try {
-      const response = await fetch(`${base}/api/fallback`, { method: "POST" });
-
-      assert.equal(response.status, 409);
-      assert.deepEqual(await response.json(), {
-        ok: false,
-        error: "No attempt is running",
-      });
-      assert.equal(mock.calls.fallback, 1);
-    } finally {
-      mock.results.fallback = { ok: true };
-    }
-  });
-
-  it("calls triggerReconnect from POST /api/reconnect", async () => {
-    mock.calls.reconnect = 0;
-    const response = await fetch(`${base}/api/reconnect`, { method: "POST" });
-
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { ok: true });
-    assert.equal(mock.calls.reconnect, 1);
-  });
-
-  it("returns 409 when the reconnect is rejected", async () => {
-    mock.calls.reconnect = 0;
-    mock.results.reconnect = { ok: false, error: "Login already in progress" };
-    try {
-      const response = await fetch(`${base}/api/reconnect`, { method: "POST" });
-
-      assert.equal(response.status, 409);
-      assert.equal(mock.calls.reconnect, 1);
-    } finally {
-      mock.results.reconnect = { ok: true };
-    }
-  });
-
-  it("calls resetPlaybook from POST /api/playbook/reset", async () => {
-    mock.calls.resetPlaybook = 0;
-    const response = await fetch(`${base}/api/playbook/reset`, { method: "POST" });
-
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { ok: true });
-    assert.equal(mock.calls.resetPlaybook, 1);
-  });
-
-  it("returns 500 when the playbook reset fails", async () => {
-    mock.calls.resetPlaybook = 0;
-    mock.results.resetPlaybook = { ok: false, error: "Disk write failed" };
-    try {
-      const response = await fetch(`${base}/api/playbook/reset`, { method: "POST" });
-
-      assert.equal(response.status, 500);
-      assert.deepEqual(await response.json(), { ok: false, error: "Disk write failed" });
-      assert.equal(mock.calls.resetPlaybook, 1);
-    } finally {
-      mock.results.resetPlaybook = { ok: true };
+  it("answers 404 on /reauth and on every address that used to take a password", async () => {
+    for (const path of [
+      "/reauth",
+      "/reauth/",
+      "/reauth/login",
+      "/reauth/start",
+      "/reauth/code",
+      "/reauth/device",
+      "/reauth/..%2fapi/status",
+      "/api/login",
+      "/api/credentials/forget",
+      "/api/push/subscribe",
+      "/api/playbook/reset",
+    ]) {
+      for (const method of ["GET", "POST"]) {
+        const response = await fetch(base + path, {
+          method,
+          headers: { "Content-Type": "application/json", Cookie: "__Secure-doggy-door=x" },
+          ...(method === "POST" ? { body: "{}" } : {}),
+        });
+        assert.equal(response.status, 404, `${method} ${path}`);
+      }
     }
   });
 
@@ -540,73 +342,150 @@ describe("web server", () => {
     assert.equal(pendingBody.target?.host, "athena.uga.edu");
   });
 
-  it("writes alert text and picks the page itself, whatever the push payload says", async () => {
-    const source = await (await fetch(`${base}/sw.js`)).text();
-    const handlers = new Map<string, (event: unknown) => void>();
-    const shown: Array<{ title: string; options: { body: string } }> = [];
-    const opened: string[] = [];
-    let windows: Array<{ url: string; focus: () => string }> = [];
-    runInNewContext(source, {
-      URL,
-      self: {
-        addEventListener: (type: string, handler: (event: unknown) => void) => handlers.set(type, handler),
-        registration: {
-          showNotification: async (title: string, options: { body: string }) => {
-            shown.push({ title, options });
-          },
-        },
-        clients: {
-          matchAll: async () => windows,
-          openWindow: async (url: string) => {
-            opened.push(url);
-          },
-        },
-      },
-    });
-    const dispatch = async (type: string, event: object): Promise<unknown> => {
-      let work: unknown;
-      handlers.get(type)!({ ...event, waitUntil: (promise: unknown) => (work = promise) });
-      return work;
-    };
-    const push = async (payload: unknown): Promise<string> => {
-      const before = shown.length;
-      await dispatch("push", payload === undefined ? { data: null } : { data: { json: () => payload } });
-      assert.equal(shown.length, before + 1, "every push must show an alert");
-      const last = shown.at(-1)!;
-      assert.equal(last.title, "Doggy Door Test: sign-in needed");
-      assert.equal(JSON.stringify(last.options).includes("evil"), false);
-      return last.options.body;
-    };
-
+  describe("service worker", () => {
+    const TOKEN = "t".repeat(32);
+    const AT = 1_800_000_000_000;
     const generic = "VPN sign-in required. Tap to open Doggy Door Test.";
-    assert.equal(
-      await push({ title: "evil", body: "evil", url: "https://evil.example/", host: "athena.uga.edu" }),
-      "Sign in to reach athena.uga.edu. Tap to open Doggy Door Test.",
-    );
-    for (const host of [
-      "evil.example.com",
-      "eviluga.edu",
-      "evil: call 555-0100 .uga.edu",
-      "evil.example/x.uga.edu",
-      `evil-${"a".repeat(55)}.uga.edu`,
-      { evil: true },
-      null,
-    ]) {
-      assert.equal(await push({ host }), generic);
+    interface Alert {
+      title: string;
+      options: { body: string; tag: string; data: { token: string } };
+      open: boolean;
     }
-    assert.equal(await push(null), generic);
-    assert.equal(await push(undefined), generic);
 
-    const notification = { close: () => undefined, data: { url: "https://evil.example/" } };
-    await dispatch("notificationclick", { notification });
-    assert.deepEqual(opened, ["/"]);
+    async function startWorker(answer: (path: string, body: unknown) => { ok: boolean; body?: unknown } | Error) {
+      const source = await (await fetch(`${base}/sw.js`)).text();
+      const handlers = new Map<string, (event: unknown) => void>();
+      const worker = {
+        alerts: [] as Alert[],
+        requests: [] as Array<{ path: string; body: unknown }>,
+        opened: [] as string[],
+        messages: [] as unknown[],
+        windows: [] as Array<{ url: string; focus: () => string; postMessage: (data: unknown) => void }>,
+        async dispatch(type: string, event: object): Promise<unknown> {
+          let work: unknown;
+          handlers.get(type)!({ ...event, waitUntil: (promise: unknown) => (work = promise) });
+          return work;
+        },
+        async push(payload: unknown): Promise<Alert> {
+          const before = worker.alerts.length;
+          await worker.dispatch("push", payload === undefined ? { data: null } : { data: { json: () => payload } });
+          assert.ok(worker.alerts.length > before, "every push must show an alert");
+          assert.equal(worker.alerts.filter((alert) => alert.open).length, 1, "iOS keeps old alerts unless they are closed");
+          assert.ok(worker.alerts.at(-1)!.open);
+          assert.equal(JSON.stringify(worker.alerts).includes("evil"), false);
+          return worker.alerts.at(-1)!;
+        },
+      };
+      runInNewContext(source, {
+        URL,
+        AbortSignal,
+        fetch: async (path: string, init: RequestInit) => {
+          assert.equal(init.method, "POST");
+          assert.equal(new Headers(init.headers).get("content-type"), "application/json");
+          const body = JSON.parse(String(init.body)) as unknown;
+          worker.requests.push({ path, body });
+          const reply = answer(path, body);
+          if (reply instanceof Error) throw reply;
+          return { ok: reply.ok, json: async () => reply.body };
+        },
+        self: {
+          addEventListener: (type: string, handler: (event: unknown) => void) => handlers.set(type, handler),
+          registration: {
+            getNotifications: async () =>
+              worker.alerts.filter((alert) => alert.open).map((alert) => ({ close: () => (alert.open = false) })),
+            showNotification: async (title: string, options: Alert["options"]) => {
+              worker.alerts.push({ title, options, open: true });
+            },
+          },
+          clients: {
+            matchAll: async () => worker.windows,
+            openWindow: async (url: string) => {
+              worker.opened.push(url);
+            },
+          },
+        },
+      });
+      return worker;
+    }
 
-    // An open portal tab is focused instead of opening a second one.
-    windows = [
-      { url: `${base}/api/status`, focus: () => "wrong page" },
-      { url: `${base}/?next=x`, focus: () => "focused" },
-    ];
-    assert.equal(await dispatch("notificationclick", { notification }), "focused");
-    assert.deepEqual(opened, ["/"]);
+    it("writes alert text and picks the page itself, whatever the push payload says", async () => {
+      const worker = await startWorker(() => new Error("no request expected"));
+      const body = async (payload: unknown): Promise<string> => {
+        const alert = await worker.push(payload);
+        assert.equal(alert.title, "Doggy Door Test: sign-in needed");
+        return alert.options.body;
+      };
+      assert.equal(
+        await body({ title: "evil", body: "evil", url: "https://evil.example/", host: "athena.uga.edu", code: "evil" }),
+        "Sign in to reach athena.uga.edu. Tap to open Doggy Door Test.",
+      );
+      for (const host of [
+        "evil.example.com",
+        "eviluga.edu",
+        "evil: call 555-0100 .uga.edu",
+        "evil.example/x.uga.edu",
+        `evil-${"a".repeat(55)}.uga.edu`,
+        { evil: true },
+        null,
+      ]) {
+        assert.equal(await body({ host }), generic);
+      }
+      assert.equal(await body(null), generic);
+      assert.equal(await body(undefined), generic);
+      assert.equal(await body({ step: "start", token: "evil token", host: null }), generic);
+      assert.equal(await body({ step: "evil", token: TOKEN, host: null }), generic);
+      assert.deepEqual(worker.requests, []);
+
+      const notification = { close: () => undefined, data: { url: "https://evil.example/" } };
+      await worker.dispatch("notificationclick", { notification });
+      assert.deepEqual(worker.opened, ["/"]);
+    });
+
+    it("starts the sign-in without a tap, then fetches and shows the code", async () => {
+      const worker = await startWorker((path) => (path === "/reauth/code" ? { ok: true, body: { code: "0482" } } : { ok: true, body: {} }));
+      const first = await worker.push({ step: "start", token: TOKEN, host: "elc.uga.edu", at: AT });
+      const time = new Date(AT).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      assert.equal(first.title, "Signing in to the VPN");
+      assert.equal(first.options.body, `For elc.uga.edu, opened at ${time}. A Duo code comes next.`);
+      const second = await worker.push({ step: "code", token: TOKEN, host: "elc.uga.edu", at: AT, code: "evil" });
+      assert.equal(second.title, "Duo code: 0482");
+      assert.equal(second.options.body, `Enter it in Duo Mobile only if you opened elc.uga.edu at ${time}.`);
+      assert.equal(worker.alerts.length, 2);
+      assert.deepEqual(worker.requests, [
+        { path: "/reauth/start", body: { token: TOKEN } },
+        { path: "/reauth/code", body: { token: TOKEN } },
+      ]);
+    });
+
+    it("asks for a tap when the background request fails, and a tap sends the token to the page", async () => {
+      for (const failure of [new Error("offline"), { ok: false, body: {} }]) {
+        const worker = await startWorker(() => failure);
+        const alert = await worker.push({ step: "start", token: TOKEN, host: "elc.uga.edu", at: AT });
+        assert.equal(alert.title, "Doggy Door Test: sign-in needed");
+        const notification = { close: () => undefined, data: alert.options.data };
+        await worker.dispatch("notificationclick", { notification });
+        assert.deepEqual(worker.opened, [`/#start=${TOKEN}`]);
+
+        // An open portal tab gets the token instead of a second tab.
+        const tab = (url: string, name: string) => ({
+          url,
+          focus: () => name,
+          postMessage: (data: unknown) => worker.messages.push(data),
+        });
+        worker.windows = [tab(`${base}/api/status`, "wrong page"), tab(`${base}/?next=x`, "focused")];
+        assert.equal(await worker.dispatch("notificationclick", { notification }), "focused");
+        assert.equal(JSON.stringify(worker.messages), JSON.stringify([{ start: TOKEN }]));
+        assert.equal(worker.opened.length, 1);
+      }
+    });
+
+    it("never shows a code that the gateway did not send", async () => {
+      for (const reply of [new Error("offline"), { ok: false, body: { code: "1234" } }, { ok: true, body: { code: "evil" } }]) {
+        const worker = await startWorker(() => reply);
+        const alert = await worker.push({ step: "code", token: TOKEN, host: null, code: "1234" });
+        assert.equal(alert.title, "Duo code ready");
+        assert.equal(alert.options.body, "Open Doggy Door Test to see it.");
+      }
+    });
   });
 });

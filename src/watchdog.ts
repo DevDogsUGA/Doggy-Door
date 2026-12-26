@@ -1,4 +1,5 @@
-// Keeps the VPN tunnel up. Run directly, this file starts a supervisor
+// Keeps the VPN tunnel up and serves the portal. src/signin.ts signs in and hands
+// over a session token, so this process never holds a password. Run directly, this file starts a supervisor
 // that owns a worker child. SIGHUP (./reload.sh) restarts the worker so that
 // edited src/*.ts files load while the container and its network namespace stay.
 
@@ -9,64 +10,28 @@ import { resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 import { clearInterval, clearTimeout, setInterval, setTimeout } from "node:timers";
 import { fileURLToPath } from "node:url";
-import {
-  DEFAULT_SERVER,
-  loginPassword,
-  SamlLogin,
-  USER_AGENT,
-  type PasswordLoginOptions,
-  type PasswordLoginResult,
-  type SamlLoginOptions,
-} from "./anyconnect.ts";
-import {
-  getPlaybookSummary,
-  resetPlaybook as resetPlaybookFile,
-  runSamlAuth,
-  type RunSamlAuthOptions,
-  type RunSamlAuthResult,
-} from "./browser-auth.ts";
+import { DEFAULT_SERVER, USER_AGENT } from "./anyconnect.ts";
 import { CaptivePortal, parseRouteList } from "./captive-portal.ts";
-import {
-  CredentialStore,
-  DEFAULT_CREDENTIAL_KEY_FILE,
-  type StoredCredentials,
-} from "./credentials.ts";
 import { boolEnv, intEnv, textEnv } from "./env.ts";
-import { DEFAULT_HTTPS_PORTAL_PORT } from "./sni-listener.ts";
-import { parseSignInHosts } from "./signin-hosts.ts";
-import { startWebServer } from "./web.ts";
 import {
-  DEFAULT_PUSH_SUBSCRIPTIONS_PATH,
-  DEFAULT_VAPID_KEY_FILE,
-  WebPushManager,
-} from "./web-push.ts";
-import type {
-  ActionResult,
-  AttemptStatus,
-  AuthProgressUpdate,
-  LoginRequest,
-  PendingTargetInfo,
-  PlaybookSummary,
-  ReturnScope,
-  SamlLoginSession,
-  SavedCredentialsSummary,
-  VpnStatus,
-  WebController,
-} from "./types.ts";
-import { DEFAULT_DUO_MODE, type DuoMode } from "./types.ts";
+  connectToSignIn,
+  DEFAULT_SIGNIN_SOCKET,
+  type AskSignIn,
+  type SignInAttempt,
+  type SignInStatus,
+  type SocketResult,
+  type VpnSession,
+} from "./signin-protocol.ts";
+import { DEFAULT_HTTPS_PORTAL_PORT, type InterceptEvent } from "./sni-listener.ts";
+import { startWebServer } from "./web.ts";
+import type { ActionResult, PendingTargetInfo, ReturnScope, VpnStatus, WebController } from "./types.ts";
 
 export interface WatchdogConfig {
   appTitle: string;
   vpnServer: string;
-  vpnGroup: string;
   vpnUserDomain: string;
   vpnRoutes: string;
-  cdpUrl: string;
-  signInHosts: readonly string[];
-  credentialKeyFile: string;
-  credentialsPath: string;
-  vapidKeyFile: string;
-  pushSubscriptionsPath: string;
+  signInSocket: string;
   webHost: string;
   webPort: number;
   loginPageUrl: string;
@@ -85,6 +50,8 @@ export interface WatchdogConfig {
 }
 
 const DEFAULT_MONITOR_MS = 15_000;
+const SIGN_IN_POLL_MS = 1_000;
+const PENDING_TARGET_TTL_MS = 10 * 60_000;
 const DEFAULT_TUNNEL_CONNECT_MS = 60_000;
 const KEEPALIVE_TIMEOUT_MS = 1_500;
 const TUNNEL_STOP_GRACE_MS = 15_000;
@@ -106,15 +73,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): WatchdogConfig
     // Older .env files contain the repository name as the default title.
     appTitle: appTitle === "Doggy-Door" ? "Doggy Door" : appTitle,
     vpnServer,
-    vpnGroup: textEnv(env, "VPN_GROUP", "01 Default"),
     vpnUserDomain: textEnv(env, "VPN_USER_DOMAIN", "uga.edu"),
     vpnRoutes: textEnv(env, "VPN_ROUTES", "128.192.0.0/16"),
-    cdpUrl: textEnv(env, "CDP_URL", "http://127.0.0.1:9222"),
-    signInHosts: parseSignInHosts(textEnv(env, "SIGN_IN_HOSTS", "")),
-    credentialKeyFile: textEnv(env, "CREDENTIAL_KEY_FILE", DEFAULT_CREDENTIAL_KEY_FILE),
-    credentialsPath: textEnv(env, "CREDENTIALS_PATH", "/data/credentials.enc"),
-    vapidKeyFile: textEnv(env, "VAPID_KEY_FILE", DEFAULT_VAPID_KEY_FILE),
-    pushSubscriptionsPath: textEnv(env, "PUSH_SUBSCRIPTIONS_PATH", DEFAULT_PUSH_SUBSCRIPTIONS_PATH),
+    signInSocket: textEnv(env, "SIGNIN_SOCKET", DEFAULT_SIGNIN_SOCKET),
     webHost: textEnv(env, "WEB_HOST", "127.0.0.1"),
     webPort: intEnv(env, "WEB_PORT", 8080),
     loginPageUrl: textEnv(env, "LOGIN_PAGE_URL", ""),
@@ -298,90 +259,54 @@ export async function sendKeepalivePacket(host: string, port: number): Promise<v
 }
 
 export interface WatchdogDeps {
-  loginPassword: (options: PasswordLoginOptions) => Promise<PasswordLoginResult>;
-  startSamlSession: (options: SamlLoginOptions) => Promise<SamlLoginSession>;
-  runSamlAuth: (options: RunSamlAuthOptions) => Promise<RunSamlAuthResult>;
+  ask: AskSignIn;
   createTunnel: (sessionToken: string) => TunnelHandle;
   sendKeepalive: (host: string, port: number) => Promise<void>;
-  getPlaybookSummary: () => Promise<PlaybookSummary>;
-  resetPlaybookFile: () => Promise<void>;
-  ensureCredentialKey: () => Promise<void>;
-  loadSavedCredentials: () => Promise<StoredCredentials | null>;
-  saveCredentials: (creds: { username: string; password: string; duoMode?: DuoMode }) => Promise<SavedCredentialsSummary>;
-  clearCredentials: () => Promise<SavedCredentialsSummary>;
-  getSavedCredentialsSummary: () => Promise<SavedCredentialsSummary>;
   setCaptivePortal: (active: boolean) => Promise<boolean>;
-  webPush?: WebPushManager | null;
   now: () => number;
   log: (message: string) => void;
 }
 
 function defaultDeps(config: WatchdogConfig): WatchdogDeps {
-  const credentials = new CredentialStore({
-    keyFile: config.credentialKeyFile,
-    credentialsPath: config.credentialsPath,
-  });
   return {
-    loginPassword,
-    startSamlSession: (options) => SamlLogin.start(options),
-    runSamlAuth,
+    ask: connectToSignIn(config.signInSocket),
     createTunnel: (sessionToken) => new OpenConnectTunnel(sessionToken, config),
     sendKeepalive: sendKeepalivePacket,
-    // This portal does not know who asks, and steps belong to one Tailscale login.
-    getPlaybookSummary: () => getPlaybookSummary(null),
-    resetPlaybookFile: () => resetPlaybookFile(null),
-    ensureCredentialKey: () => credentials.ensureKey(),
-    loadSavedCredentials: () => credentials.load(),
-    saveCredentials: (creds) => credentials.save(creds),
-    clearCredentials: () => credentials.clear(),
-    getSavedCredentialsSummary: () => credentials.getSummary(),
     setCaptivePortal: async () => false,
     now: () => Date.now(),
     log: logLine,
   };
 }
 
-function idleAttempt(browserUrl: string): AttemptStatus {
-  return {
-    active: false,
-    tier: null,
-    stage: "idle",
-    message: "",
-    username: null,
-    pushSentAt: null,
-    duoCode: null,
-    error: null,
-    startedAt: null,
-    browserUrl,
-    recording: false,
-  };
-}
-
-function emptyPlaybook(): PlaybookSummary {
-  return { exists: false, stepCount: 0, updatedAt: null, steps: [] };
-}
-
-function emptySavedCredentials(): SavedCredentialsSummary {
-  return { enabled: true, saved: false, username: null, duoMode: DEFAULT_DUO_MODE, updatedAt: null };
-}
-
-function throwIfCancelled(signal: AbortSignal): void {
-  if (signal.aborted) throw new Error("The sign-in was cancelled.");
-}
+const NO_ATTEMPT: SignInAttempt = {
+  active: false,
+  automatic: false,
+  tier: null,
+  stage: "idle",
+  username: null,
+  pushSentAt: null,
+  duoCode: null,
+  error: null,
+  startedAt: null,
+  recording: false,
+  sessionReady: false,
+};
 
 export class Watchdog implements WebController {
   readonly #config: WatchdogConfig;
   readonly #deps: WatchdogDeps;
-  #attempt: AttemptStatus;
-  #playbookSummary: PlaybookSummary = emptyPlaybook();
-  #savedCredentials: SavedCredentialsSummary;
+  readonly #pendingTargets = new Map<string, PendingTargetInfo>();
+  /** The last answer of the sign-in process, or null while it does not answer. */
+  #signIn: SignInStatus | null = null;
+  #polling: Promise<void> | null = null;
+  #connecting = false;
+  /** Why the tunnel did not start after the last sign-in. */
+  #tunnelError: { startedAt: number | null; message: string } | null = null;
   #captivePortalActive = false;
   #tunnel: TunnelHandle | null = null;
   #cookie: string | null = null;
   #method: string | null = null;
-  #fallbackController: AbortController | null = null;
-  #cancelController: AbortController | null = null;
-  #monitorTimer: NodeJS.Timeout | null = null;
+  readonly #timers: NodeJS.Timeout[] = [];
   #ticking = false;
   #stopped = false;
   #lastKeepaliveAt = 0;
@@ -389,87 +314,53 @@ export class Watchdog implements WebController {
   constructor(config: WatchdogConfig, deps: Partial<WatchdogDeps> = {}) {
     this.#config = config;
     this.#deps = { ...defaultDeps(config), ...deps };
-    this.#attempt = idleAttempt(config.browserUrl);
-    this.#savedCredentials = emptySavedCredentials();
   }
 
   async init(): Promise<void> {
-    await this.#ensureCredentialKey();
-    await this.#refreshPlaybook();
-    await this.#refreshSavedCredentials();
-    if (this.#deps.webPush != null) {
-      try {
-        await this.#deps.webPush.init();
-      } catch (err: unknown) {
-        this.#deps.log(`Web Push init failed: ${errorMessage(err)}`);
-      }
-    }
     await this.#syncCaptivePortal(true);
-    if (this.#monitorTimer !== null) clearInterval(this.#monitorTimer);
-    this.#monitorTimer = setInterval(() => {
-      void this.tick();
-    }, this.#config.monitorIntervalMs);
-    this.#monitorTimer.unref();
+    this.#timers.push(
+      setInterval(() => void this.tick(), this.#config.monitorIntervalMs),
+      setInterval(() => void this.poll(), SIGN_IN_POLL_MS),
+    );
+    for (const timer of this.#timers) timer.unref();
   }
 
   async stop(): Promise<void> {
     this.#stopped = true;
-    if (this.#monitorTimer !== null) {
-      clearInterval(this.#monitorTimer);
-      this.#monitorTimer = null;
-    }
-    this.#cancelController?.abort();
+    for (const timer of this.#timers.splice(0)) clearInterval(timer);
     const tunnel = this.#tunnel;
     this.#tunnel = null;
     if (tunnel !== null) await tunnel.stop();
     await this.#syncCaptivePortal(false, true);
   }
 
-  getStatus(): VpnStatus {
+  async getStatus(): Promise<VpnStatus> {
+    await this.poll();
     const tunnel = this.#tunnel;
-    const publicKey = this.#deps.webPush?.publicKey ?? null;
+    const signIn = this.#signIn;
+    // The session token stays in this process. The page does not learn that one is waiting.
+    const { sessionReady: _, ...attempt } = signIn?.attempt ?? NO_ATTEMPT;
+    if (this.#connecting) {
+      Object.assign(attempt, { active: true, stage: "connecting_tunnel", duoCode: null, pushSentAt: null, error: null });
+    } else if (this.#tunnelError !== null && !attempt.active) {
+      Object.assign(attempt, { stage: "failed", error: this.#tunnelError.message });
+    }
     return {
       connected: tunnel !== null && tunnel.alive(),
       expiry: tunnel?.expiry ?? null,
       method: this.#method,
-      attempt: { ...this.#attempt },
-      playbook: { ...this.#playbookSummary, steps: [...this.#playbookSummary.steps] },
-      savedCredentials: { ...this.#savedCredentials },
+      attempt,
+      pause: signIn?.pause ?? { reason: null, waitUntil: null, ignoredAt: [] },
+      signIn: signIn === null ? "offline" : signIn.ready ? "ready" : "no-login-page",
       captivePortalActive: this.#captivePortalActive,
-      webPush: {
-        enabled: publicKey !== null,
-        publicKey,
-      },
       browserUrl: this.#config.browserUrl,
     };
   }
 
   getPendingTarget(peerIp: string): PendingTargetInfo | null {
-    return this.#deps.webPush?.getPendingTarget(peerIp) ?? null;
-  }
-
-  async subscribePush(peerIp: string, subscription: unknown, muted = false): Promise<ActionResult> {
-    if (this.#deps.webPush == null) {
-      return { ok: false, error: "Web Push alerts are not enabled." };
-    }
-    try {
-      await this.#deps.webPush.subscribe(peerIp, subscription, muted);
-      return { ok: true };
-    } catch (err: unknown) {
-      return { ok: false, error: errorMessage(err) };
-    }
-  }
-
-  async unsubscribePush(endpoint: string): Promise<ActionResult> {
-    if (this.#deps.webPush == null) {
-      return { ok: false, error: "Web Push alerts are not enabled." };
-    }
-    try {
-      await this.#deps.webPush.unsubscribe(endpoint);
-      return { ok: true };
-    } catch (err: unknown) {
-      return { ok: false, error: errorMessage(err) };
-    }
+    const target = this.#pendingTargets.get(peerIp);
+    if (target === undefined || this.#deps.now() - target.seenAt > PENDING_TARGET_TTL_MS) return null;
+    return { ...target };
   }
 
   getAllowedReturnScope(): ReturnScope {
@@ -479,80 +370,76 @@ export class Watchdog implements WebController {
     };
   }
 
-  startLogin(req: LoginRequest): ActionResult {
-    if (this.#stopped) return { ok: false, error: "The watchdog is stopping." };
-    if (this.#attempt.active) {
-      return { ok: false, error: "A sign-in attempt is already in progress." };
-    }
-    if (req.useSaved === true) {
-      if (!this.#savedCredentials.enabled || !this.#savedCredentials.saved) {
-        return { ok: false, error: "No saved credentials are available." };
-      }
-    } else {
-      const username = (req.username ?? "").trim();
-      const password = req.password ?? "";
-      if (username.length === 0 || password.length === 0) {
-        return { ok: false, error: "Username and password are required." };
-      }
-    }
-
-    const fallbackController = new AbortController();
-    const cancelController = new AbortController();
-    this.#fallbackController = fallbackController;
-    this.#cancelController = cancelController;
-    const displayUser = req.useSaved === true ? this.#savedCredentials.username : (req.username ?? "").trim();
-    this.#attempt = {
-      ...this.#attempt,
-      active: true,
-      tier: null,
-      stage: "idle",
-      message: "Starting sign-in.",
-      username: displayUser,
-      pushSentAt: null,
-      duoCode: null,
-      error: null,
-      startedAt: this.#deps.now(),
-      recording: false,
-    };
-    void this.#runAuth(req, fallbackController, cancelController);
-    return { ok: true };
+  /** A device opened a blocked site. The sign-in process decides whether to send an alert. */
+  async reportIntercept({ peerIp, host }: InterceptEvent): Promise<void> {
+    if (host !== null) this.#pendingTargets.set(peerIp, { host, port: 443, seenAt: this.#deps.now() });
+    if (this.#connecting || this.#tunnel?.alive() === true) return;
+    await this.#request({ type: "intercept", peerIp, host });
   }
 
-  triggerFallback(): ActionResult {
-    if (!this.#attempt.active) return { ok: false, error: "No sign-in attempt is running." };
-    if (this.#attempt.tier === 3) return { ok: true };
-    this.#fallbackController?.abort();
-    return { ok: true };
+  useRemoteBrowser(): Promise<ActionResult> {
+    return this.#request({ type: "remote_browser" });
+  }
+
+  cancelSignIn(): Promise<ActionResult> {
+    return this.#request({ type: "cancel" });
   }
 
   triggerReconnect(): ActionResult {
-    if (this.#attempt.active) {
+    if (this.#connecting || this.#signIn?.attempt.active === true) {
       return { ok: false, error: "A sign-in attempt is already in progress." };
     }
     void this.tick();
     return { ok: true };
   }
 
-  resetPlaybook(): ActionResult {
-    this.#playbookSummary = emptyPlaybook();
-    void this.#resetPlaybookFile();
-    return { ok: true };
+  async #request(message: Parameters<AskSignIn>[0]): Promise<ActionResult> {
+    try {
+      const { ok, error } = (await this.#deps.ask(message)) as SocketResult;
+      return error === null ? { ok } : { ok, error };
+    } catch {
+      return { ok: false, error: "The sign-in service is not running." };
+    }
   }
 
-  async forgetCredentials(): Promise<ActionResult> {
+  /** Reads the sign-in status and starts the tunnel when a session is ready. */
+  poll(): Promise<void> {
+    this.#polling ??= this.#readSignIn().finally(() => {
+      this.#polling = null;
+    });
+    return this.#polling;
+  }
+
+  async #readSignIn(): Promise<void> {
+    const before = this.#signIn;
     try {
-      this.#savedCredentials = await this.#deps.clearCredentials();
-      this.#deps.log("Cleared saved credentials.");
-      return { ok: true };
+      this.#signIn = await this.#deps.ask({ type: "status" });
+    } catch {
+      this.#signIn = null;
+      if (before !== null) this.#deps.log("The sign-in service does not answer.");
+      return;
+    }
+    const { startedAt, sessionReady } = this.#signIn.attempt;
+    if (this.#tunnelError?.startedAt !== startedAt) this.#tunnelError = null;
+    if (sessionReady && !this.#connecting && !this.#stopped) void this.#takeSession(startedAt);
+  }
+
+  async #takeSession(startedAt: number | null): Promise<void> {
+    this.#connecting = true;
+    try {
+      const { session } = await this.#deps.ask({ type: "session" });
+      if (session !== null) await this.#connectTunnel(session);
     } catch (err: unknown) {
-      const reason = errorMessage(err);
-      this.#deps.log(`Clearing saved credentials failed: ${reason}`);
-      return { ok: false, error: reason };
+      const message = errorMessage(err);
+      this.#deps.log(`The tunnel did not start: ${message}`);
+      this.#tunnelError = { startedAt, message };
+    } finally {
+      this.#connecting = false;
     }
   }
 
   async tick(): Promise<void> {
-    if (this.#ticking || this.#stopped || this.#attempt.active) return;
+    if (this.#ticking || this.#stopped || this.#connecting) return;
     this.#ticking = true;
     try {
       await this.#checkTunnel();
@@ -563,209 +450,25 @@ export class Watchdog implements WebController {
     }
   }
 
-  // Sign-in pipeline: tier 1 (direct password + Duo push), then tier 2
-  // (automated Chrome), then tier 3 (remote browser with recording).
-  async #runAuth(
-    req: LoginRequest,
-    fallbackController: AbortController,
-    cancelController: AbortController,
-  ): Promise<void> {
-    const cancelSignal = cancelController.signal;
-    try {
-      const creds = await this.#resolveCredentials(req, cancelSignal);
-      this.#patchAttempt({ username: creds.username });
-      const duoMode = req.duoMode ?? creds.duoMode;
-
-      let connected = false;
-      if (duoMode !== "verified_push") {
-        const direct = await this.#tryPasswordLogin(creds, cancelSignal);
-        if (direct !== null) {
-          await this.#connectTunnel(direct.sessionToken, `Non-SAML (${direct.tunnelGroup})`, cancelSignal);
-          connected = true;
-        }
-      }
-      if (!connected) {
-        await this.#runSamlFlow(creds, fallbackController, cancelSignal);
-      }
-
-      // A saved sign-in rewrites the file only to remember a changed Duo mode, and
-      // only if the credentials were not forgotten while the sign-in ran.
-      const shouldSave =
-        req.useSaved === true
-          ? this.#savedCredentials.saved && duoMode !== creds.duoMode
-          : req.saveCredentials === true && this.#savedCredentials.enabled;
-      if (shouldSave) {
-        await this.#persistCredentials({ ...creds, duoMode });
-      }
-    } catch (err: unknown) {
-      this.#finishAfterError(err, cancelSignal);
-    }
-  }
-
-  async #resolveCredentials(
-    req: LoginRequest,
-    cancelSignal: AbortSignal,
-  ): Promise<{ username: string; password: string; duoMode: DuoMode }> {
-    if (req.useSaved === true) {
-      const saved = await this.#deps.loadSavedCredentials();
-      throwIfCancelled(cancelSignal);
-      if (saved === null) {
-        throw new Error("No saved credentials are available.");
-      }
-      return { username: saved.username, password: saved.password, duoMode: saved.duoMode };
-    }
-    const username = (req.username ?? "").trim();
-    const password = req.password ?? "";
-    if (username.length === 0 || password.length === 0) {
-      throw new Error("Username and password are required.");
-    }
-    return { username, password, duoMode: DEFAULT_DUO_MODE };
-  }
-
-  async #tryPasswordLogin(
-    creds: { username: string; password: string },
-    cancelSignal: AbortSignal,
-  ): Promise<PasswordLoginResult | null> {
-    const pushSentAt = this.#deps.now();
-    this.#patchAttempt({
-      tier: 1,
-      stage: "tier1_password",
-      pushSentAt,
-      message: `Duo push requested for ${creds.username}. Verify the timestamp before approving on your phone.`,
-    });
-    try {
-      const result = await this.#deps.loginPassword({
-        username: creds.username,
-        password: creds.password,
-        server: this.#config.vpnServer,
-      });
-      throwIfCancelled(cancelSignal);
-      return result;
-    } catch (err: unknown) {
-      throwIfCancelled(cancelSignal);
-      const reason = errorMessage(err);
-      this.#deps.log(`Direct non-SAML sign-in failed: ${reason}`);
-      this.#patchAttempt({
-        pushSentAt: null,
-        message: `Direct non-SAML failed (${reason}). Falling back to automated Chrome SSO.`,
-      });
-      return null;
-    }
-  }
-
-  async #runSamlFlow(
-    creds: { username: string; password: string },
-    fallbackController: AbortController,
-    cancelSignal: AbortSignal,
-  ): Promise<void> {
-    this.#patchAttempt({ tier: 2, stage: "tier2_init", message: "Opening the SSO sign-in page." });
-    const result = await this.#deps.runSamlAuth({
-      startSession: () =>
-        this.#deps.startSamlSession({ group: this.#config.vpnGroup, server: this.#config.vpnServer }),
-      username: creds.username,
-      password: creds.password,
-      userDomain: this.#config.vpnUserDomain,
-      signInHosts: this.#config.signInHosts,
-      cdpUrl: this.#config.cdpUrl,
-      playbook: null,
-      fallbackSignal: fallbackController.signal,
-      cancelSignal,
-      onUpdate: (update) => this.#onAuthUpdate(update),
-    });
-    throwIfCancelled(cancelSignal);
-    const sessionToken = await result.session.finish(result.token);
-    throwIfCancelled(cancelSignal);
-    await this.#refreshPlaybook();
-    const method = result.usedTier === 2 ? "SAML (automated)" : "SAML (remote browser)";
-    await this.#connectTunnel(sessionToken, method, cancelSignal);
-  }
-
-  #onAuthUpdate(update: AuthProgressUpdate): void {
-    const pushSentAt =
-      update.stage === "tier2_duo_wait"
-        ? (this.#attempt.pushSentAt ?? this.#deps.now())
-        : update.tier === 3
-          ? null
-          : this.#attempt.pushSentAt;
-    this.#patchAttempt({
-      tier: update.tier,
-      stage: update.stage,
-      message: update.message,
-      pushSentAt,
-      duoCode: update.duoCode ?? null,
-      recording: update.recording ?? this.#attempt.recording,
-    });
-  }
-
-  async #connectTunnel(sessionToken: string, method: string, cancelSignal: AbortSignal): Promise<void> {
-    this.#patchAttempt({ stage: "connecting_tunnel", message: "Starting VPN tunnel..." });
+  async #connectTunnel(session: VpnSession): Promise<void> {
     const previous = this.#tunnel;
     this.#tunnel = null;
     if (previous !== null) await previous.stop();
-    throwIfCancelled(cancelSignal);
 
-    this.#cookie = sessionToken;
-    const tunnel = this.#deps.createTunnel(sessionToken);
+    this.#cookie = session.token;
+    const tunnel = this.#deps.createTunnel(session.token);
     const connected = await tunnel.waitConnected(this.#config.tunnelConnectTimeoutMs);
-    if (cancelSignal.aborted) {
-      await tunnel.stop();
-      throwIfCancelled(cancelSignal);
-    }
-    if (!connected) {
+    if (!connected || this.#stopped) {
       await tunnel.stop();
       throw new Error("The VPN tunnel did not connect in time.");
     }
 
     this.#tunnel = tunnel;
-    this.#method = method;
+    this.#method = session.method;
     this.#lastKeepaliveAt = this.#deps.now();
-    this.#deps.webPush?.clearPendingTargets();
+    this.#pendingTargets.clear();
     await this.#syncCaptivePortal(false, true);
-    this.#patchAttempt({
-      active: false,
-      stage: "succeeded",
-      message: "VPN connected.",
-      pushSentAt: null,
-      duoCode: null,
-      error: null,
-      recording: false,
-    });
-    this.#deps.log(`VPN connected via ${method}.`);
-  }
-
-  async #persistCredentials(creds: { username: string; password: string; duoMode: DuoMode }): Promise<void> {
-    try {
-      this.#savedCredentials = await this.#deps.saveCredentials(creds);
-      this.#deps.log("Saved encrypted credentials for future sign-ins.");
-    } catch (err: unknown) {
-      this.#deps.log(`Saving credentials failed: ${errorMessage(err)}`);
-    }
-  }
-
-  #finishAfterError(err: unknown, cancelSignal: AbortSignal): void {
-    if (cancelSignal.aborted) {
-      this.#patchAttempt({
-        active: false,
-        stage: "idle",
-        message: "Sign-in cancelled.",
-        pushSentAt: null,
-        duoCode: null,
-        error: null,
-        recording: false,
-      });
-      return;
-    }
-    const message = errorMessage(err);
-    this.#deps.log(`Sign-in failed: ${message}`);
-    this.#patchAttempt({
-      active: false,
-      stage: "failed",
-      message: "Sign-in failed.",
-      error: message,
-      pushSentAt: null,
-      duoCode: null,
-      recording: false,
-    });
+    this.#deps.log(`VPN connected via ${session.method}.`);
   }
 
   async #checkTunnel(): Promise<void> {
@@ -779,7 +482,7 @@ export class Watchdog implements WebController {
     }
     if (!tunnel.alive()) {
       if (await this.#reuseCookie(tunnel, nowSec)) return;
-      if (this.#attempt.active || this.#stopped) return;
+      if (this.#connecting || this.#stopped) return;
       await this.#syncCaptivePortal(true);
       return;
     }
@@ -807,7 +510,7 @@ export class Watchdog implements WebController {
 
     const retry = this.#deps.createTunnel(cookie);
     const connected = await retry.waitConnected(this.#config.tunnelConnectTimeoutMs);
-    const stillCurrent = this.#tunnel === dead && !this.#attempt.active && !this.#stopped;
+    const stillCurrent = this.#tunnel === dead && !this.#connecting && !this.#stopped;
     if (connected && retry.alive() && stillCurrent) {
       this.#tunnel = retry;
       this.#lastKeepaliveAt = this.#deps.now();
@@ -831,43 +534,6 @@ export class Watchdog implements WebController {
       this.#captivePortalActive = false;
       this.#deps.log(`Captive portal update failed: ${errorMessage(err)}`);
     }
-  }
-
-  async #refreshPlaybook(): Promise<void> {
-    try {
-      this.#playbookSummary = await this.#deps.getPlaybookSummary();
-    } catch (err: unknown) {
-      this.#deps.log(`Playbook refresh failed: ${errorMessage(err)}`);
-    }
-  }
-
-  async #resetPlaybookFile(): Promise<void> {
-    try {
-      await this.#deps.resetPlaybookFile();
-    } catch (err: unknown) {
-      this.#deps.log(`Playbook reset failed: ${errorMessage(err)}`);
-    }
-  }
-
-  async #ensureCredentialKey(): Promise<void> {
-    try {
-      await this.#deps.ensureCredentialKey();
-    } catch (err: unknown) {
-      this.#deps.log(`Credential key startup check failed: ${errorMessage(err)}`);
-    }
-  }
-
-  async #refreshSavedCredentials(): Promise<void> {
-    try {
-      this.#savedCredentials = await this.#deps.getSavedCredentialsSummary();
-    } catch (err: unknown) {
-      this.#savedCredentials = emptySavedCredentials();
-      this.#deps.log(`Saved credentials check failed: ${errorMessage(err)}`);
-    }
-  }
-
-  #patchAttempt(patch: Partial<AttemptStatus>): void {
-    this.#attempt = { ...this.#attempt, ...patch };
   }
 }
 
@@ -962,12 +628,6 @@ function runSupervisor(): void {
 async function runWorker(): Promise<void> {
   const config = loadConfig();
   const routes = parseRouteList(config.vpnRoutes);
-  const webPush = new WebPushManager({
-    vapidKeyFile: config.vapidKeyFile,
-    subscriptionsPath: config.pushSubscriptionsPath,
-    log: logLine,
-  });
-
   const captivePortal = new CaptivePortal({
     enabled: config.captivePortalEnabled,
     loginPageUrl: config.loginPageUrl,
@@ -980,9 +640,12 @@ async function runWorker(): Promise<void> {
     allowedDomain: config.vpnUserDomain,
     vpnServerHost: new URL(config.vpnServer).hostname,
     onHttpsIntercept: (event) => {
-      void webPush.notifyIntercept(event.peerIp, event.host);
+      void watchdog.reportIntercept(event);
     },
     log: logLine,
+  });
+  const watchdog = new Watchdog(config, {
+    setCaptivePortal: (active) => captivePortal.setTunnelConnected(!active),
   });
   await captivePortal.start();
   if (captivePortal.port !== null) {
@@ -991,10 +654,6 @@ async function runWorker(): Promise<void> {
     );
   }
 
-  const watchdog = new Watchdog(config, {
-    setCaptivePortal: (active) => captivePortal.setTunnelConnected(!active),
-    webPush,
-  });
   await watchdog.init();
   const web = await startWebServer({
     controller: watchdog,
