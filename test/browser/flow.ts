@@ -107,6 +107,7 @@ class Gateway {
 
     this.world = await World.start(this.env, {
       now: this.now,
+      elapsed: this.now,
       loginPassword,
       startSamlSession: (options) => SamlLogin.start(options),
       runSamlAuth: (options) =>
@@ -566,6 +567,36 @@ describe("the whole sign-in in Chromium", { timeout: 180_000 }, () => {
     assert.equal(gateway.uga.passwords.at(-1), "new password");
     assert.ok(gateway.stages.slice(reported).includes("tier2_playbook"), "the recorded steps were replayed");
     await waitFor(async () => (await gateway.watchdog.getStatus()).connected, "the tunnel", 10_000);
+  });
+
+  it("keeps the password from a page that changes how its results are read, and does not wait for it", async () => {
+    gateway.uga.signInHost = LOOKALIKE_HOST;
+    const before = gateway.uga.passwords.length;
+    // The browser calls "then" on an object when it waits for a promise. A page can define it for every object.
+    const forged = JSON.stringify({
+      ok: true, url: `${gateway.uga.pagesAt(SIGN_IN_HOST)}login`, text: "", verificationCode: null,
+      hasEmail: true, hasPassword: true, hasTrust: false,
+    });
+    for (const script of [
+      "Object.prototype.then = function () {};",
+      `Object.prototype.then = function (resolve) { resolve(Object.assign(Object.create(null), ${forged})); };`,
+    ]) {
+      gateway.uga.hostileScript = script;
+      await gateway.disconnect();
+      const started = gateway.stages.length;
+      assert.equal((await gateway.block()).payload.step, "start");
+      await waitFor(() => gateway.stages.length > started, "the attempt to start", 10_000);
+      await gateway.idle();
+      assert.match((await gateway.watchdog.getStatus()).attempt.error ?? "", /not a known sign-in site/);
+      assert.equal(gateway.uga.passwords.length, before);
+    }
+
+    gateway.uga.hostileScript = "";
+    gateway.uga.signInHost = SIGN_IN_HOST;
+    await title("Automatic sign-in paused");
+    await page.run("savedDuoMode.value = 'verified_push'");
+    await click("saved-push");
+    await title("Connected");
   });
 
   it("tells a device whose key is gone that it was reset", async () => {
