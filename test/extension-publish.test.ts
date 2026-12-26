@@ -7,7 +7,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FIREFOX_ID, SETTINGS } from "../scripts/extension-publish.ts";
+import { FIREFOX_ID, Redactor, SETTINGS } from "../scripts/extension-publish.ts";
 import type { Store } from "../scripts/extension-publish.ts";
 
 // Runs the real script in its own process against a local server that plays the store.
@@ -182,8 +182,8 @@ async function expect(kind: RegExp, code: number, ...args: Parameters<typeof run
   assert.match(result.output, kind);
   assert.equal(result.code, code, result.output);
   assert.equal(leaks(result), false, "the output holds a credential");
-  assert.match(result.summary, /^- .+\n$/);
-  assert.match(result.summary, kind);
+  assert.match(result.summary, /^- [\w -]+: [\w ]+\. `[^`]+`\n$/, "the text from the store is code");
+  assert.match(result.summary.replaceAll("`", ""), kind);
   assert.doesNotMatch(result.output, /\n\s+at |UnhandledPromise/, "the script must not crash");
   return result;
 }
@@ -225,6 +225,15 @@ describe("publishing the extension", { concurrency: true }, () => {
     assert.equal(upload.headers.authorization, `ApiKey ${ENV.EDGE_API_KEY}`);
     assert.equal(upload.headers["x-clientid"], ENV.EDGE_CLIENT_ID);
     assert.equal(upload.headers["content-type"], "application/zip");
+    const submission = seen.find(({ route }) => route === EDGE_PUBLISH);
+    assert.ok(submission);
+    assert.equal(submission.headers.authorization, `ApiKey ${ENV.EDGE_API_KEY}`);
+    assert.equal(submission.headers["x-clientid"], ENV.EDGE_CLIENT_ID);
+    assert.equal(submission.headers["content-type"], "application/json");
+    const body: unknown = JSON.parse(submission.body.toString());
+    assert.ok(typeof body === "object" && body !== null && "notes" in body);
+    assert.deepEqual(Object.keys(body), ["notes"]);
+    assert.match(String(body.notes), /DevDogsUGA\/Doggy-Door/);
     const lookup = seen.find(({ route }) => route === EDGE_VERSION);
     assert.equal(lookup?.headers.authorization, undefined, "the public lookup gets no credential");
   });
@@ -286,6 +295,22 @@ describe("publishing the extension", { concurrency: true }, () => {
   const rejected: [string, Store, Routes, RegExp][] = [
     ["Chrome refuses the upload", "chrome", { [CHROME_UPLOAD]: { status: 400, json: { error: { message: "Invalid manifest" } } } }, /HTTP 400.*Invalid manifest/],
     ["Chrome fails the upload", "chrome", { [CHROME_UPLOAD]: { json: { uploadState: "FAILED" } } }, /rejected the package, upload state FAILED/],
+    [
+      "Chrome fails the upload later", "chrome",
+      { [CHROME_STATUS]: [{ json: {} }, { json: { lastAsyncUploadState: "IN_PROGRESS" } }, { json: { lastAsyncUploadState: "FAILED", itemId: "last answer" } }] },
+      /upload state FAILED\. The store said: .*last answer/,
+    ],
+    ["Chrome rejects the submission", "chrome", { [CHROME_PUBLISH]: { json: { state: "REJECTED" } } }, /state REJECTED/],
+    ["Chrome cancels the submission", "chrome", { [CHROME_PUBLISH]: { json: { state: "CANCELLED" } } }, /state CANCELLED/],
+    [
+      "Chrome has the version in an unknown state", "chrome",
+      { [CHROME_STATUS]: { json: { submittedItemRevisionStatus: revision("ITEM_STATE_UNSPECIFIED", VERSION) } } },
+      /unknown state ITEM_STATE_UNSPECIFIED/,
+    ],
+    ["Edge only mentions another error code in its text", "edge", { [EDGE_UPLOAD_STATUS]: edgeFailure("BadPackage", "Not InProgressSubmission") }, /BadPackage/],
+    ["Edge only mentions an unchanged package in its text", "edge", { [EDGE_PUBLISH_STATUS]: edgeFailure("Other", "Not NoModulesUpdated") }, /Other/],
+    ["Firefox disables the new version", "firefox", { [AMO_CREATE]: { status: 201, json: { file: { status: "disabled" } } } }, /Raise the version/],
+    ["Firefox refuses the submission", "firefox", { [AMO_CREATE]: { status: 400, json: { version: ["Too low"] } } }, /HTTP 400.*Too low/],
     ["Edge rejects the package", "edge", { [EDGE_UPLOAD_STATUS]: edgeFailure("BadPackage", "Bad manifest") }, /rejected the package.*Bad manifest/],
     ["Edge refuses the submission", "edge", { [EDGE_PUBLISH_STATUS]: edgeFailure("SubmissionValidationError") }, /SubmissionValidationError/],
     [
@@ -300,8 +325,68 @@ describe("publishing the extension", { concurrency: true }, () => {
       const { output } = await expect(/FAILED/, 1, store, routes);
       assert.match(output, reason);
       assert.match(output, /^::error::/m);
+      assert.doesNotMatch(output, /may have reached/, "a clear refusal needs no check");
     });
   }
+
+  // The store took the request or may have taken it, but its answer does not say so.
+  const doubtful: [string, Store, Routes][] = [
+    ["Chrome answers with an unspecified state", "chrome", { [CHROME_PUBLISH]: { json: { state: "ITEM_STATE_UNSPECIFIED" } } }],
+    ["Chrome answers without a state", "chrome", { [CHROME_PUBLISH]: { json: {} } }],
+    ["Chrome answers with a page", "chrome", { [CHROME_PUBLISH]: { text: "<html>Hello</html>" } }],
+    ["Chrome has a server error", "chrome", { [CHROME_PUBLISH]: { status: 503, text: "busy" } }],
+    ["Edge has a server error", "edge", { [EDGE_PUBLISH]: { status: 500 } }],
+    ["Edge does not name the operation", "edge", { [EDGE_PUBLISH]: { status: 202 } }],
+    ["Edge does not show the result", "edge", { [EDGE_PUBLISH_STATUS]: { status: 401 } }],
+    ["Edge answers without a status", "edge", { [EDGE_PUBLISH_STATUS]: { json: { id: "op-2", message: "Please contact support" } } }],
+    ["Firefox answers without a state", "firefox", { [AMO_CREATE]: { status: 201, json: { version: VERSION } } }],
+    ["Firefox answers with an unknown state", "firefox", { [AMO_CREATE]: { status: 201, json: { file: { status: "nominated" } } } }],
+    ["Firefox answers with a page", "firefox", { [AMO_CREATE]: { text: "<html>Hello</html>" } }],
+  ];
+  for (const [name, store, routes] of doubtful) {
+    it(`fails and asks for a check of the store when ${name}`, async () => {
+      await expect(/FAILED.*The submission may have reached the store\. Check the store/, 1, store, routes);
+    });
+  }
+  for (const [store, route] of [["chrome", CHROME_PUBLISH], ["edge", EDGE_PUBLISH], ["firefox", AMO_CREATE]] as const) {
+    it(`asks for a check of the store when the answer to a submission to ${store} is lost`, async () => {
+      // The limit also counts for the requests before, so it leaves room for a busy machine.
+      await expect(/FAILED.*no answer within 3 seconds.*may have reached the store/, 1, store, { [route]: { hang: true } }, { options: { requestMs: 3000 } });
+    });
+  }
+
+  for (const [name, reply] of [
+    ["a page", { text: "<html>Maintenance</html>" }],
+    ["no state", { json: { version: VERSION } }],
+    ["an unknown state", { json: { file: { status: "nominated" } } }],
+  ] satisfies [string, Reply][]) {
+    it(`uploads nothing and fails when Firefox answers the version lookup with ${name}`, async () => {
+      const { seen, output } = await expect(/FAILED/, 1, "firefox", { [AMO_VERSION]: reply });
+      assert.deepEqual(posts(seen), []);
+      assert.doesNotMatch(output, /may have reached/);
+    });
+  }
+
+  it("hides the email of the service account but not other text with parts of it", () => {
+    const redactor = new Redactor();
+    redactor.add(ENV.CHROME_SERVICE_ACCOUNT_EMAIL, false);
+    redactor.add(ENV.EDGE_API_KEY);
+    const help = "https://console.cloud.google.com/iam-admin/serviceaccounts";
+    assert.equal(redactor.clean(`${ENV.CHROME_SERVICE_ACCOUNT_EMAIL} see ${help}`), `[redacted] see ${help}`);
+    assert.equal(redactor.clean(`key ${ENV.EDGE_API_KEY.slice(3, 20)}`), "key [redacted]");
+  });
+
+  it("keeps harmless Google addresses in its output", async () => {
+    const help = "https://console.cloud.google.com/iam-admin/serviceaccounts";
+    const { output } = await expect(/FAILED/, 1, "chrome", { [CHROME_STATUS]: { status: 403, text: `See ${help}` } });
+    assert.ok(output.includes(help));
+  });
+
+  it("shows links and images from a store only as code", async () => {
+    const text = "[Rotate](https://evil.example/a) `![x](https://evil.example/b.png)`";
+    const { summary } = await expect(/FAILED/, 1, "chrome", { [CHROME_UPLOAD]: { status: 400, text } });
+    assert.match(summary, /^- Chrome Web Store: FAILED\. `[^`]*\[Rotate\]\(https:\/\/evil\.example\/a\)[^`]*!\[x\][^`]*`\n$/);
+  });
 
   /** Answers as a careless server would: with every credential of the store. */
   const echo = (store: Store) => ({ headers, body }: Seen): Reply => ({
@@ -339,9 +424,10 @@ describe("publishing the extension", { concurrency: true }, () => {
   });
 
   it("does not let an answer write workflow commands", async () => {
-    const { output } = await expect(/FAILED/, 1, "chrome", { [CHROME_UPLOAD]: { status: 400, text: "x\n::set-env name=A::b\r##[error]c" } });
+    const { output } = await expect(/FAILED/, 1, "chrome", { [CHROME_UPLOAD]: { status: 400, text: "x\n::set-env name=A::b\r##[error]c %0A::set-env" } });
     assert.equal(output.match(/::/g)?.length, 2, output);
     assert.doesNotMatch(output, /##\[/);
+    assert.match(output, /^::error::.*%250A/m);
   });
 
   const silent: [Store, string][] = [["chrome", CHROME_UPLOAD], ["edge", EDGE_UPLOAD], ["firefox", AMO_UPLOAD]];
