@@ -187,6 +187,8 @@ describe("portal status", () => {
     const status = makeStatus();
     status.attempt.active = true;
     status.attempt.stage = "tier2_duo_wait";
+    status.attempt.duoCode = "0482";
+    check(status, "Enter in Duo Mobile", "0482");
     status.attempt.duoCode = "078";
     check(status, "Enter in Duo Mobile", "078");
     status.attempt.duoCode = "7849abc";

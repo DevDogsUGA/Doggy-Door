@@ -755,6 +755,7 @@ h2 { font-size: 21px; margin-bottom: 6px; }
   letter-spacing: -.03em;
   white-space: nowrap;
 }
+.code[data-digits="4"] { font-size: min(36vw, 230px); letter-spacing: 0; }
 .code, .row, #banner-detail { font-variant-numeric: tabular-nums; }
 .row, .inset, details, #return-card, .msg, #alerts-card, footer { border-top: 1px solid var(--rule); }
 .row {
@@ -1111,6 +1112,7 @@ ${ALERTS_STATE_SCRIPT}
     if (currentDuoCode !== (state.code || null)) {
       currentDuoCode = state.code || null;
       var code = currentDuoCode || "";
+      el.duoCode.dataset.digits = String(code.length);
       el.duoCode.textContent = code.length === 6 ? code.slice(0, 3) + " " + code.slice(3) : code;
       el.duoCode.setAttribute("aria-label", code.split("").join(" "));
       el.copyDuo.textContent = "Copy code";
