@@ -12,6 +12,7 @@ const COOKIE_ATTRIBUTES = "Path=/reauth; HttpOnly; Secure; SameSite=Strict";
 const COOKIE_MAX_AGE_SEC = 400 * 24 * 3600;
 const COOKIE_VALUE = /^([\w-]{22})\.([\w-]{16})\.([\w-]{22,3900})$/;
 const MAX_DEVICES = 32;
+const DAY_MS = 24 * 3600_000;
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -205,7 +206,9 @@ export class DeviceStore {
     const device = this.#devices.get(id);
     if (device === undefined) return;
     const peerIp = usefulPeerIp(device.peerIp, latest);
-    if (peerIp !== device.peerIp) await this.#put({ ...device, peerIp, seenAt: this.#now() });
+    const now = this.#now();
+    // Once a day is enough to tell a device in use from an old one. A time in the future is wrong, so replace it too.
+    if (peerIp !== device.peerIp || Math.abs(now - device.seenAt) > DAY_MS) await this.#put({ ...device, peerIp, seenAt: now });
   }
 
   async remove(id: string): Promise<void> {
@@ -221,9 +224,18 @@ export class DeviceStore {
         this.#devices.delete(other.id);
       }
     }
-    const oldest = [...this.#devices.values()].sort((a, b) => a.seenAt - b.seenAt);
-    for (const extra of oldest.slice(0, Math.max(0, oldest.length - MAX_DEVICES))) this.#devices.delete(extra.id);
+    while (this.#devices.size > MAX_DEVICES) this.#devices.delete(this.#leastNeeded(device.id));
     await this.#save();
+  }
+
+  /** The oldest record of the login that has the most, so that no login can push out the devices of others. */
+  #leastNeeded(newest: string): string {
+    const all = [...this.#devices.values()];
+    const count = (owner: string | null): number => all.filter((device) => device.owner === owner).length;
+    const [first] = all
+      .filter((device) => device.id !== newest)
+      .sort((a, b) => count(b.owner) - count(a.owner) || a.seenAt - b.seenAt);
+    return first?.id ?? newest;
   }
 
   #save(): Promise<void> {

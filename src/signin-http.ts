@@ -78,25 +78,24 @@ export function portalOriginOf(loginPageUrl: string): string | null {
   }
 }
 
-async function readJson(req: http.IncomingMessage): Promise<Body | Reply> {
+/** Tagged, because the client chooses every field of the body. */
+type Read = { ok: true; body: Body } | { ok: false; reply: Reply };
+
+async function readJson(req: http.IncomingMessage): Promise<Read> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req as AsyncIterable<Buffer>) {
     total += chunk.length;
-    if (total > MAX_BODY_BYTES) return refuse(413, "The request is too large.");
+    if (total > MAX_BODY_BYTES) return { ok: false, reply: refuse(413, "The request is too large.") };
     chunks.push(chunk);
   }
   try {
     const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (typeof body === "object" && body !== null && !Array.isArray(body)) return body as Body;
+    if (typeof body === "object" && body !== null && !Array.isArray(body)) return { ok: true, body: body as Body };
   } catch {
     // Answered below.
   }
-  return refuse(400, "The request must be a JSON object.");
-}
-
-function isReply(value: Body | Reply): value is Reply {
-  return typeof value.status === "number" && "body" in value;
+  return { ok: false, reply: refuse(400, "The request must be a JSON object.") };
 }
 
 export function createSignInHttpServer(options: SignInHttpOptions): http.Server {
@@ -105,7 +104,7 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
   // It encodes a login with other characters as ASCII, so compare the text as it is.
   const ownerOf = (req: http.IncomingMessage): string | null => {
     const login = req.headers["tailscale-user-login"];
-    return typeof login === "string" && login !== "" && login.length <= MAX_OWNER ? login : null;
+    return typeof login === "string" && login !== "" ? login : null;
   };
   const known = (req: http.IncomingMessage) => devices.open(req.headers.cookie, ownerOf(req));
   const playbookOf = (req: http.IncomingMessage) => playbookFileOf(options.playbookDir, ownerOf(req));
@@ -121,7 +120,6 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
       const found = known(req);
       let cookie: string | undefined;
       if (found === null && hasDeviceCookie(req.headers.cookie)) cookie = CLEAR_COOKIE;
-      if (found !== null) await devices.seen(found.device.id, peerOf(req).ip);
       const saved = found?.device.saved === true && found.login !== null;
       if (found !== null && !saved && found.login !== null && !service.isSaving(found.device.id)) {
         // UGA never accepted this password, so replace the copy with an empty one.
@@ -192,7 +190,6 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
         return { ...OK, cookie };
       }
       await devices.setSubscription(found.device.id, subscription);
-      await devices.seen(found.device.id, peer.ip);
       return OK;
     },
 
@@ -228,8 +225,17 @@ export function createSignInHttpServer(options: SignInHttpOptions): http.Server 
     if (req.headers.origin !== options.portalOrigin) return refuse(403, "Open Doggy Door at its own address.");
     const mediaType = (req.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
     if (mediaType !== "application/json") return refuse(415, "Send JSON.");
-    const body = await readJson(req);
-    return isReply(body) ? body : route(req, body);
+    // Never shorten it or leave it out. Without a login, a request counts as a tagged device.
+    if ((ownerOf(req) ?? "").length > MAX_OWNER) return refuse(403, "This Tailscale login is too long.");
+    const read = await readJson(req);
+    if (!read.ok) return read.reply;
+    const found = known(req);
+    if (found !== null) {
+      await devices.seen(found.device.id, peerOf(req).ip).catch(() => {
+        options.log("signin: could not save the last visit of a device");
+      });
+    }
+    return route(req, read.body);
   }
 
   return http.createServer((req, res) => {
