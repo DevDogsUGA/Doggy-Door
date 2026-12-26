@@ -53,7 +53,7 @@ describe("captive portal HTTP server", () => {
       loginPageUrl: "https://uga-gw.example.ts.net/",
       host: "127.0.0.1",
       port: 0,
-      title: "Doggy-Door",
+      title: "Doggy Door",
     });
     try {
       const response = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>(
@@ -99,12 +99,12 @@ describe("captive portal HTTP server", () => {
       loginPageUrl: "",
       host: "127.0.0.1",
       port: 0,
-      title: "Doggy-Door",
+      title: "Doggy Door",
     });
     try {
       const response = await fetch(`http://127.0.0.1:${started.port}/`, { redirect: "manual" });
       assert.equal(response.status, 503);
-      assert.match(await response.text(), /Doggy-Door/);
+      assert.match(await response.text(), /Doggy Door/);
     } finally {
       await started.close();
     }

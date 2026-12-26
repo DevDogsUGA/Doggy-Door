@@ -198,16 +198,22 @@ function makeHarness(
 }
 
 describe("loadConfig", () => {
-  it("applies defaults for Doggy-Door, captive portal, and credential store", () => {
+  it("uses the app name for new and existing installs and preserves custom titles", () => {
+    assert.equal(loadConfig({}).appTitle, "Doggy Door");
+    assert.equal(loadConfig({ APP_TITLE: "Doggy-Door" }).appTitle, "Doggy Door");
+    assert.equal(loadConfig({ APP_TITLE: "Campus VPN" }).appTitle, "Campus VPN");
+  });
+
+  it("applies defaults for Doggy Door, captive portal, and credential store", () => {
     const config = loadConfig({
-      APP_TITLE: "Doggy-Door",
+      APP_TITLE: "Doggy Door",
       WEB_PORT: "9090",
       CAPTIVE_PORTAL_PORT: "8088",
       CAPTIVE_PORTAL_ENABLED: "false",
       CREDENTIAL_KEY_FILE: "/run/secrets/cred.key",
       IDLE_KEEPALIVE_MIN: "0",
     });
-    assert.equal(config.appTitle, "Doggy-Door");
+    assert.equal(config.appTitle, "Doggy Door");
     assert.equal(config.vpnServer, "https://remote.uga.edu/");
     assert.equal(config.vpnGroup, "01 Default");
     assert.equal(config.vpnUserDomain, "uga.edu");

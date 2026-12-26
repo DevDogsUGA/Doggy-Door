@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Doggy-Door Captive Redirect",
+  "name": "Doggy Door Captive Redirect",
   "version": "0.1.0",
-  "description": "Redirects failed HTTPS campus navigations directly to your Doggy-Door VPN portal when the tunnel is disconnected.",
+  "description": "Redirects failed HTTPS campus navigations directly to your Doggy Door VPN portal when the tunnel is disconnected.",
   "permissions": [
     "webNavigation",
     "storage"
@@ -21,7 +21,7 @@
     "open_in_tab": true
   },
   "action": {
-    "default_title": "Doggy-Door Settings"
+    "default_title": "Doggy Door Settings"
   },
   "browser_specific_settings": {
     "gecko": {
