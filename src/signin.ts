@@ -69,10 +69,11 @@ export async function startSignIn(
   const { fetchImpl, ...depOverrides } = overrides;
   const log = overrides.log ?? logLine;
   const now = overrides.now ?? Date.now;
+  const elapsed = overrides.elapsed ?? (() => performance.now());
   const vapid = await ensureVapidKeys(join(config.stateDir, "vapid.json"));
   const devices = new DeviceStore(join(config.stateDir, "devices.json"), now);
   await devices.load();
-  const limits = new SignInLimits(join(config.stateDir, "limits.json"), now);
+  const limits = new SignInLimits(join(config.stateDir, "limits.json"), now, elapsed);
   await limits.load();
 
   const service = new SignInService(config, devices, limits, {
@@ -81,6 +82,7 @@ export async function startSignIn(
     runSamlAuth,
     sendPush: (subscription, payload) => sendWebPush(vapid, subscription, payload, fetchImpl, now()),
     now,
+    elapsed,
     log,
     ...depOverrides,
   });
