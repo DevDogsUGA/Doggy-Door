@@ -1,3 +1,5 @@
+import type { SignInAttempt, SignInPause } from "./signin-protocol.ts";
+
 export type AuthTier = 1 | 2 | 3;
 
 // "push": approve a plain Duo push, sent by the direct RADIUS sign-in.
@@ -23,20 +25,6 @@ export type AttemptStage =
   | "succeeded"
   | "failed";
 
-export interface AttemptStatus {
-  active: boolean;
-  tier: AuthTier | null;
-  stage: AttemptStage;
-  message: string;
-  username: string | null;
-  pushSentAt: number | null;
-  duoCode: string | null;
-  error: string | null;
-  startedAt: number | null;
-  browserUrl: string;
-  recording: boolean;
-}
-
 export type PlaybookValueRef = "$EMAIL" | "$MYID" | "$USERNAME" | "$PASSWORD";
 
 export interface PlaybookStep {
@@ -61,19 +49,6 @@ export interface PlaybookSummary {
   steps: PlaybookStep[];
 }
 
-export interface SavedCredentialsSummary {
-  enabled: boolean;
-  saved: boolean;
-  username: string | null;
-  duoMode: DuoMode;
-  updatedAt: string | null;
-}
-
-export interface WebPushStatus {
-  enabled: boolean;
-  publicKey: string | null;
-}
-
 export interface PendingTargetInfo {
   host: string;
   port: number;
@@ -89,20 +64,13 @@ export interface VpnStatus {
   connected: boolean;
   expiry: number | null;
   method: string | null;
-  attempt: AttemptStatus;
-  playbook: PlaybookSummary;
-  savedCredentials: SavedCredentialsSummary;
+  /** Without the session token or a hint that one is waiting. */
+  attempt: Omit<SignInAttempt, "sessionReady">;
+  pause: SignInPause;
+  /** no-login-page: LOGIN_PAGE_URL is missing or not https, so nobody can sign in. */
+  signIn: "ready" | "offline" | "no-login-page";
   captivePortalActive: boolean;
-  webPush: WebPushStatus;
   browserUrl: string;
-}
-
-export interface LoginRequest {
-  username?: string;
-  password?: string;
-  useSaved?: boolean;
-  saveCredentials?: boolean;
-  duoMode?: DuoMode;
 }
 
 export interface ActionResult {
@@ -111,16 +79,12 @@ export interface ActionResult {
 }
 
 export interface WebController {
-  getStatus(): VpnStatus;
-  startLogin(req: LoginRequest): ActionResult;
-  triggerFallback(): ActionResult;
+  getStatus(): Promise<VpnStatus>;
+  useRemoteBrowser(): Promise<ActionResult>;
+  cancelSignIn(): Promise<ActionResult>;
   triggerReconnect(): ActionResult;
-  resetPlaybook(): ActionResult;
-  forgetCredentials(): Promise<ActionResult> | ActionResult;
-  getPendingTarget?(peerIp: string): PendingTargetInfo | null;
-  subscribePush?(peerIp: string, subscription: unknown, muted?: boolean): Promise<ActionResult>;
-  unsubscribePush?(endpoint: string): Promise<ActionResult>;
-  getAllowedReturnScope?(): ReturnScope;
+  getPendingTarget(peerIp: string): PendingTargetInfo | null;
+  getAllowedReturnScope(): ReturnScope;
 }
 
 export interface AuthProgressUpdate {

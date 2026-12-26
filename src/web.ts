@@ -1,5 +1,5 @@
 import * as http from "node:http";
-import { DUO_MODES, isDuoMode, type LoginRequest, type ReturnScope, type WebController } from "./types.ts";
+import type { ActionResult, ReturnScope, WebController } from "./types.ts";
 import { normalizePeerIp } from "./web-push.ts";
 
 export interface WebServerOptions {
@@ -12,7 +12,6 @@ export interface WebServerOptions {
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8080;
 const DEFAULT_TITLE = "Doggy Door";
-const MAX_BODY_BYTES = 16 * 1024;
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
@@ -23,17 +22,10 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
     "default-src 'self'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'",
 };
 
-class BodyTooLargeError extends Error {
-  constructor() {
-    super("Request body exceeds 16 KB");
-    this.name = "BodyTooLargeError";
-  }
-}
-
 export function createWebServer(options: WebServerOptions): http.Server {
   const controller = options.controller;
   const title = options.title ?? DEFAULT_TITLE;
-  const scope = controller.getAllowedReturnScope?.() ?? { domain: "", cidrs: [] };
+  const scope = controller.getAllowedReturnScope();
   const page = renderPage(title, scope);
   const manifest = renderManifest(title);
   const serviceWorker = renderServiceWorker(title, scope.domain);
@@ -135,247 +127,42 @@ async function route(
     return;
   }
   if (method === "GET" && path === "/api/status") {
-    sendJson(res, 200, controller.getStatus());
+    sendJson(res, 200, await controller.getStatus());
     return;
   }
   if (method === "GET" && path === "/api/pending-target") {
     const peerIp = getClientPeerIp(req);
-    const target = controller.getPendingTarget?.(peerIp) ?? null;
+    const target = controller.getPendingTarget(peerIp);
     sendJson(res, 200, { target });
     return;
   }
-  if (method === "POST" && path === "/api/push/subscribe") {
-    await handlePushSubscribe(controller, req, res);
-    return;
-  }
-  if (method === "POST" && path === "/api/push/unsubscribe") {
-    await handlePushUnsubscribe(controller, req, res);
-    return;
-  }
-  if (method === "POST" && path === "/api/login") {
-    await handleLogin(controller, req, res);
-    return;
-  }
-  if (method === "POST" && path === "/api/credentials/forget") {
-    const result = await controller.forgetCredentials();
-    sendActionResult(res, result, 200, 500);
-    return;
-  }
-  if (method === "POST" && path === "/api/fallback") {
-    sendActionResult(res, controller.triggerFallback(), 200, 409);
-    return;
-  }
-  if (method === "POST" && path === "/api/reconnect") {
-    sendActionResult(res, controller.triggerReconnect(), 200, 409);
-    return;
-  }
-  if (method === "POST" && path === "/api/playbook/reset") {
-    sendActionResult(res, controller.resetPlaybook(), 200, 500);
+  const action = method === "POST" ? actionFor(controller, path) : null;
+  if (action !== null) {
+    // A page on another origin needs a preflight to send JSON, and this server never answers one.
+    if ((req.headers["content-type"] ?? "").split(";")[0]?.trim() !== "application/json") {
+      sendJson(res, 415, { ok: false, error: "Send JSON." });
+      return;
+    }
+    const result = await action();
+    sendJson(res, result.ok ? 200 : 409, result.ok ? { ok: true } : { ok: false, error: result.error ?? "Action failed" });
     return;
   }
 
+  // Tailscale Serve sends /reauth to the sign-in process. If a request for it
+  // arrives here, the routing is wrong and this process must not handle it.
   sendJson(res, 404, { ok: false, error: "Not found" });
 }
 
-async function readJsonObject(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-): Promise<Record<string, unknown> | null> {
-  let raw: string;
-  try {
-    raw = await readBody(req);
-  } catch (err: unknown) {
-    if (err instanceof BodyTooLargeError) {
-      res.setHeader("Connection", "close");
-      sendJson(res, 413, { ok: false, error: "Request body too large" });
+function actionFor(controller: WebController, path: string): (() => Promise<ActionResult> | ActionResult) | null {
+  switch (path) {
+    case "/api/fallback":
+      return () => controller.useRemoteBrowser();
+    case "/api/cancel":
+      return () => controller.cancelSignIn();
+    case "/api/reconnect":
+      return () => controller.triggerReconnect();
+    default:
       return null;
-    }
-    throw err;
-  }
-  const parsed = parseJson(raw);
-  if (!isPlainObject(parsed)) {
-    sendJson(res, 400, { ok: false, error: "Body must be a JSON object" });
-    return null;
-  }
-  return parsed;
-}
-
-async function handlePushSubscribe(
-  controller: WebController,
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-): Promise<void> {
-  if (controller.subscribePush === undefined) {
-    sendJson(res, 404, { ok: false, error: "Web Push is not available" });
-    return;
-  }
-  const body = await readJsonObject(req, res);
-  if (body === null) return;
-  const subscription = body.subscription ?? body;
-  const muted = isTruthyFlag(body.muted);
-  const result = await controller.subscribePush(getClientPeerIp(req), subscription, muted);
-  sendActionResult(res, result, 200, 400);
-}
-
-async function handlePushUnsubscribe(
-  controller: WebController,
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-): Promise<void> {
-  if (controller.unsubscribePush === undefined) {
-    sendJson(res, 404, { ok: false, error: "Web Push is not available" });
-    return;
-  }
-  const body = await readJsonObject(req, res);
-  if (body === null) return;
-  const endpoint = typeof body.endpoint === "string" ? body.endpoint.trim() : "";
-  if (endpoint.length === 0) {
-    sendJson(res, 400, { ok: false, error: "endpoint is required" });
-    return;
-  }
-  const result = await controller.unsubscribePush(endpoint);
-  sendActionResult(res, result, 200, 400);
-}
-
-async function handleLogin(
-  controller: WebController,
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-): Promise<void> {
-  let raw: string;
-  try {
-    raw = await readBody(req);
-  } catch (err: unknown) {
-    if (err instanceof BodyTooLargeError) {
-      res.setHeader("Connection", "close");
-      sendJson(res, 413, { ok: false, error: "Request body too large" });
-      return;
-    }
-    throw err;
-  }
-
-  const [mediaType = ""] = (req.headers["content-type"] ?? "").split(";");
-  const type = mediaType.trim().toLowerCase();
-
-  let fields: Record<string, unknown>;
-  if (type === "application/json") {
-    const parsed: unknown = parseJson(raw);
-    if (!isPlainObject(parsed)) {
-      sendJson(res, 400, { ok: false, error: "Body must be a JSON object" });
-      return;
-    }
-    fields = parsed;
-  } else if (type === "application/x-www-form-urlencoded") {
-    fields = Object.fromEntries(new URLSearchParams(raw).entries());
-  } else {
-    sendJson(res, 415, {
-      ok: false,
-      error: "Content-Type must be application/json or application/x-www-form-urlencoded",
-    });
-    return;
-  }
-
-  const useSaved = isTruthyFlag(fields.useSaved);
-  const duoMode = fields.duoMode;
-  if (duoMode !== undefined && !isDuoMode(duoMode)) {
-    sendJson(res, 400, { ok: false, error: `duoMode must be one of: ${DUO_MODES.join(", ")}` });
-    return;
-  }
-
-  let login: LoginRequest;
-  if (useSaved) {
-    login = { useSaved: true };
-  } else {
-    const username = typeof fields.username === "string" ? fields.username.trim() : "";
-    const password = typeof fields.password === "string" ? fields.password : "";
-    if (username.length === 0) {
-      sendJson(res, 400, { ok: false, error: "username is required" });
-      return;
-    }
-    if (password.length === 0) {
-      sendJson(res, 400, { ok: false, error: "password is required" });
-      return;
-    }
-    login = {
-      username,
-      password,
-      saveCredentials: isTruthyFlag(fields.saveCredentials),
-    };
-  }
-
-  if (duoMode !== undefined) login.duoMode = duoMode;
-
-  const result = controller.startLogin(login);
-  if (result.ok) {
-    sendJson(res, 202, { ok: true });
-  } else {
-    sendJson(res, 409, { ok: false, error: result.error ?? "Login could not start" });
-  }
-}
-
-function readBody(req: http.IncomingMessage): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let settled = false;
-
-    req.on("data", (chunk: Buffer) => {
-      if (settled) {
-        return;
-      }
-      total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        settled = true;
-        reject(new BodyTooLargeError());
-        req.resume();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (!settled) {
-        settled = true;
-        resolve(Buffer.concat(chunks).toString("utf8"));
-      }
-    });
-    req.on("error", (err: Error) => {
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
-  });
-}
-
-function parseJson(raw: string): unknown {
-  try {
-    return JSON.parse(raw) as unknown;
-  } catch {
-    return undefined;
-  }
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isTruthyFlag(value: unknown): boolean {
-  if (value === true) {
-    return true;
-  }
-  return typeof value === "string" && ["on", "true", "1"].includes(value.toLowerCase());
-}
-
-function sendActionResult(
-  res: http.ServerResponse,
-  result: { ok: boolean; error?: string },
-  successStatus: number,
-  failureStatus: number,
-): void {
-  if (result.ok) {
-    sendJson(res, successStatus, { ok: true });
-  } else {
-    sendJson(res, failureStatus, { ok: false, error: result.error ?? "Action failed" });
   }
 }
 
@@ -445,7 +232,8 @@ var HOSTNAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{
 
 // A leaked push key lets someone else send alerts. The alert text and the page
 // it opens are therefore fixed here. The payload can only name a VPN hostname,
-// kept short so a phone's preview shows the whole name including the domain.
+// kept short so a phone's preview shows the whole name including the domain,
+// a time and a one-time token. A Duo code comes only from the gateway.
 function allowedHost(value) {
   if (typeof value !== "string" || value.length > 60 || !DOMAIN) { return ""; }
   var host = value.toLowerCase();
@@ -459,36 +247,105 @@ self.addEventListener("install", function () {
 self.addEventListener("activate", function (event) {
   event.waitUntil(self.clients.claim());
 });
+function readMessage(event) {
+  var data = null;
+  try { data = event.data.json(); } catch (err) { data = null; }
+  data = data || {};
+  return {
+    step: data.step === "start" || data.step === "code" ? data.step : "",
+    token: typeof data.token === "string" && /^[\\w-]{20,64}$/.test(data.token) ? data.token : "",
+    host: allowedHost(data.host),
+    time: typeof data.at === "number" && data.at > 0
+      ? new Date(data.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+      : ""
+  };
+}
+
+function show(title, body, token) {
+  // iOS keeps the earlier alert despite the same tag, so close it here.
+  return self.registration.getNotifications()
+    .then(function (list) { list.forEach(function (item) { item.close(); }); })
+    .catch(function () {})
+    .then(function () {
+      return self.registration.showNotification(title, {
+        body: body,
+        icon: "/icon.svg",
+        badge: "/icon.svg",
+        tag: "doggy-door-reauth",
+        renotify: true,
+        data: { token: token || "" }
+      });
+    });
+}
+
+function showSignInNeeded(message) {
+  return show(
+    TITLE + ": sign-in needed",
+    message.host
+      ? "Sign in to reach " + message.host + ". Tap to open " + TITLE + "."
+      : "VPN sign-in required. Tap to open " + TITLE + ".",
+    message.step === "start" ? message.token : ""
+  );
+}
+
+// The browser adds the device cookie. No script can read it.
+function post(path, token) {
+  return fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: token }),
+    signal: AbortSignal.timeout(8000)
+  }).then(function (response) {
+    if (!response.ok) { throw new Error("The gateway refused the request."); }
+    return response.json();
+  });
+}
+
+function onStart(message) {
+  // Show an alert first. iOS stops push for apps that stay silent.
+  return show(
+    "Signing in to the VPN",
+    "For " + (message.host || "a VPN site") + (message.time ? ", opened at " + message.time : "") + ". A Duo code comes next."
+  ).then(function () {
+    return post("/reauth/start", message.token);
+  }).catch(function () {
+    return showSignInNeeded(message);
+  });
+}
+
+function onCode(message) {
+  return post("/reauth/code", message.token).then(function (reply) {
+    if (!/^[0-9]{3,6}$/.test(reply.code)) { throw new Error("The gateway sent no code."); }
+    return show(
+      "Duo code: " + reply.code,
+      "Enter it in Duo Mobile only if you opened " + (message.host || "a VPN site") +
+        (message.time ? " at " + message.time : "") + "."
+    );
+  }).catch(function () {
+    return show("Duo code ready", "Open " + TITLE + " to see it.");
+  });
+}
+
 self.addEventListener("push", function (event) {
-  var host = "";
-  try {
-    host = allowedHost(event.data.json().host);
-  } catch (err) {
-    host = "";
-  }
-  // Always call showNotification so iOS Safari never revokes the push subscription.
+  var message = readMessage(event);
   event.waitUntil(
-    self.registration.showNotification(TITLE + ": sign-in needed", {
-      body: host
-        ? "Sign in to reach " + host + ". Tap to open " + TITLE + "."
-        : "VPN sign-in required. Tap to open " + TITLE + ".",
-      icon: "/icon.svg",
-      badge: "/icon.svg",
-      tag: "doggy-door-reauth",
-      renotify: true
-    })
+    message.step === "start" && message.token ? onStart(message)
+      : message.step === "code" && message.token ? onCode(message)
+      : showSignInNeeded(message)
   );
 });
 self.addEventListener("notificationclick", function (event) {
+  var token = (event.notification.data && event.notification.data.token) || "";
   event.notification.close();
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(function (list) {
       for (var i = 0; i < list.length; i += 1) {
         if (new URL(list[i].url).pathname === "/" && "focus" in list[i]) {
+          if (token) { list[i].postMessage({ start: token }); }
           return list[i].focus();
         }
       }
-      return self.clients.openWindow("/");
+      return self.clients.openWindow(token ? "/#start=" + token : "/");
     })
   );
 });
@@ -536,6 +393,9 @@ ${PAGE_CSS}
 <div id="duo-card" class="inset hidden">
 <button type="button" id="copy-duo" class="primary">Copy code</button>
 </div>
+<div id="duo-browser-card" class="inset hidden">
+<a id="duo-browser" target="_blank" rel="noopener">Use the remote browser instead</a>
+</div>
 </section>
 
 <div id="fallback-card" class="inset hidden">
@@ -559,7 +419,7 @@ ${PAGE_CSS}
 </section>
 <p id="saved-message" class="msg hidden" role="status"></p>
 
-<form id="login-form" method="post" action="/api/login" class="hidden">
+<form id="login-form" method="post" action="/reauth/login" class="hidden">
 <div class="row">
 <label for="username">MyID</label>
 <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
@@ -578,10 +438,10 @@ ${PAGE_CSS}
 <option value="verified_push">Enter a code</option>
 </select>
 </div>
-<label id="save-creds-row" class="inset check hidden" for="saveCredentials">
-<input id="saveCredentials" name="saveCredentials" type="checkbox">
-<span>Save my password on this gateway</span>
-<small>Anyone with portal access can start a sign-in with it.</small>
+<label class="inset check" for="saveCredentials">
+<input id="saveCredentials" type="checkbox">
+<span>Save my password on this device</span>
+<small>Only this gateway can decrypt it.</small>
 </label>
 <div class="inset">
 <button type="submit" id="submit" class="primary">Sign in to VPN</button>
@@ -598,7 +458,8 @@ ${PAGE_CSS}
 <button type="button" id="reconnect">Reconnect with the current session</button>
 <button type="button" id="fallback-switch">Switch to manual sign-in</button>
 <a id="browser-link" target="_blank" rel="noopener">Open remote browser</a>
-<button type="button" id="forget-creds">Remove saved password</button>
+<button type="button" id="cancel-attempt">Cancel sign-in</button>
+<button type="button" id="forget-creds">Forget this device</button>
 <section id="alerts-card" class="hidden">
 <h2>Sign-in alerts</h2>
 <p id="alerts-detail"></p>
@@ -677,8 +538,40 @@ export const PORTAL_STATE_SCRIPT = `
         detail: remaining > 0 ? formatDuration(remaining) + " left" : ""
       };
     }
+    if (status.signIn === "offline") {
+      return { kind: "bad", title: "Sign-in is unavailable", detail: "The sign-in service is not running.", blocked: true };
+    }
+    if (status.signIn === "no-login-page") {
+      return { kind: "bad", title: "Sign-in is unavailable", detail: "Set LOGIN_PAGE_URL on the gateway.", blocked: true };
+    }
+    var pause = status.pause || {};
+    var times = (pause.ignoredAt || []).map(formatClock);
+    if (pause.reason === "password") {
+      return { kind: "bad", title: "Password rejected", detail: "Automatic sign-in is paused. Sign in with your current password." };
+    }
+    if (pause.reason) {
+      return {
+        kind: "bad",
+        title: "Automatic sign-in paused",
+        detail: (times.length ? "No Duo approval at " + times.join(" or ") + ". " : "") + "Sign in to turn it back on."
+      };
+    }
+    if (pause.waitUntil) {
+      return {
+        kind: "bad",
+        title: "Sign-in failed",
+        detail: "No Duo approval at " + times[times.length - 1] + ". Automatic sign-in waits until " + formatClock(pause.waitUntil) + "."
+      };
+    }
     if (attempt.error) { return { kind: "bad", title: "Sign-in failed" }; }
     return { kind: "off", title: "Disconnected" };
+  }
+
+  function formatClock(ms) {
+    var date = new Date(ms);
+    var time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (date.toDateString() === new Date().toDateString()) { return time; }
+    return date.toLocaleDateString([], { month: "short", day: "numeric" }) + ", " + time;
   }
 
   function formatDuration(seconds) {
@@ -886,6 +779,8 @@ ${PORTAL_STATE_SCRIPT}
     requestRow: byId("request-row"),
     pushTime: byId("push-time"),
     duoCard: byId("duo-card"),
+    duoBrowserCard: byId("duo-browser-card"),
+    duoBrowser: byId("duo-browser"),
     duoCode: byId("duo-code"),
     copyDuo: byId("copy-duo"),
     fallbackCard: byId("fallback-card"),
@@ -895,12 +790,12 @@ ${PORTAL_STATE_SCRIPT}
     savedCard: byId("saved-card"),
     savedDuoMode: byId("savedDuoMode"),
     savedPush: byId("saved-push"),
+    cancelAttempt: byId("cancel-attempt"),
     forgetCreds: byId("forget-creds"),
     savedMessage: byId("saved-message"),
     form: byId("login-form"),
     username: byId("username"),
     password: byId("password"),
-    saveCredsRow: byId("save-creds-row"),
     saveCredentials: byId("saveCredentials"),
     duoMode: byId("duoMode"),
     submit: byId("submit"),
@@ -925,11 +820,12 @@ ${PORTAL_STATE_SCRIPT}
   var currentDuoCode = null;
   var savedDuoModeTouched = false;
   var redirectedToNext = false;
-  var vapidPublicKey = null;
+  // What the sign-in service knows about this device, or null before it answers.
+  var device = null;
+  var deviceError = "";
   var currentPushSub = null;
   var pushStateKnown = false;
   var alertsBusy = false;
-  var unsavedEndpoint = null;
 
   function isSafeHttpUrl(value) {
     return typeof value === "string" && /^https?:\\/\\//i.test(value);
@@ -1032,6 +928,7 @@ ${PORTAL_STATE_SCRIPT}
 ${ALERTS_STATE_SCRIPT}
   var ALERTS_TEXT = {
     on: "Alerts are on for this device.",
+    "on-saved": "Alerts are on. Opening a blocked site starts a sign-in.",
     off: "Get an alert when a site needs you to sign in to the VPN.",
     install: "Add this page to your Home Screen to get alerts.",
     insecure: "Alerts need HTTPS. Open this page at its https:// address.",
@@ -1046,7 +943,7 @@ ${ALERTS_STATE_SCRIPT}
 
   function currentAlertsState() {
     return alertsState({
-      subscribed: Boolean(currentPushSub),
+      subscribed: Boolean(currentPushSub && device && device.alerts),
       secure: window.isSecureContext,
       pushSupported: pushSupported(),
       // iPadOS reports itself as a Mac, but no Mac has a touch screen.
@@ -1058,12 +955,12 @@ ${ALERTS_STATE_SCRIPT}
   }
 
   function renderAlerts() {
-    if (!vapidPublicKey || !pushStateKnown) {
+    if (!device || !pushStateKnown) {
       visible(el.alertsCard, false);
       return;
     }
     var state = currentAlertsState();
-    el.alertsDetail.textContent = ALERTS_TEXT[state];
+    el.alertsDetail.textContent = ALERTS_TEXT[state === "on" && device.saved ? "on-saved" : state];
     visible(el.alertsInstall, state === "install");
     visible(el.alertsActions, state === "on" || state === "off");
     el.alertsToggle.textContent = state === "on" ? "Turn off alerts" : "Turn on alerts";
@@ -1078,10 +975,30 @@ ${ALERTS_STATE_SCRIPT}
         })
       : Promise.resolve(null);
     return lookup.catch(function () { return null; }).then(function (sub) {
-      // A subscription the gateway refused does not count as on.
-      currentPushSub = sub && sub.endpoint !== unsavedEndpoint ? sub : null;
+      currentPushSub = sub;
       pushStateKnown = true;
+      return refreshDevice();
+    });
+  }
+
+  // Asks what this device has saved. The portal's own server never sees this request.
+  function refreshDevice() {
+    var earlierError = deviceError;
+    return postJson("/reauth/device", { endpoint: currentPushSub ? currentPushSub.endpoint : null }).then(function (result) {
+      if (!result.httpOk) { throw new Error(result.body.error); }
+      device = result.body;
+      deviceError = "";
+      if (device.reset) {
+        showMessage(el.formMessage, "This device was reset. Save your password and turn on alerts again.", "error");
+      }
+    }).catch(function (err) {
+      device = null;
+      deviceError = (err && err.message) || "Could not reach the sign-in service.";
+    }).then(function () {
+      if (deviceError) { showMessage(el.formMessage, deviceError, "error"); }
+      else if (earlierError && el.formMessage.textContent === earlierError) { showMessage(el.formMessage, "", ""); }
       renderAlerts();
+      if (lastStatus) { renderForms(); renderMore(); }
     });
   }
 
@@ -1106,7 +1023,9 @@ ${ALERTS_STATE_SCRIPT}
   function renderBanner(state) {
     el.banner.className = "banner " + state.kind + (state.code ? " with-code" : "");
     // Polls with unchanged text should not repeat a screen reader announcement.
-    if (el.bannerTitle.textContent !== state.title) { el.bannerTitle.textContent = state.title; }
+    // The word joiner keeps "sign-in" on one line.
+    var title = state.title.replace(/-/g, "-\\u2060");
+    if (el.bannerTitle.textContent !== title) { el.bannerTitle.textContent = title; }
     var detail = state.detail || "";
     if (el.bannerDetail.textContent !== detail) { el.bannerDetail.textContent = detail; }
     if (currentDuoCode !== (state.code || null)) {
@@ -1128,19 +1047,18 @@ ${ALERTS_STATE_SCRIPT}
 
   function renderForms() {
     if (!lastStatus) { return; }
-    var saved = lastStatus.savedCredentials || {};
+    var saved = device || {};
     var active = lastStatus.attempt?.active;
-    var signIn = !active && (!lastStatus.connected || renewing);
+    var ready = lastStatus.signIn === "ready" && (device || deviceError);
+    var signIn = ready && !active && (!lastStatus.connected || renewing);
     var useSaved = saved.saved && !enteringPassword;
     visible(el.savedCard, signIn && useSaved);
     visible(el.form, signIn && !useSaved);
     visible(el.cancel, renewing || saved.saved);
     el.cancel.textContent = renewing ? "Cancel" : "Use saved account";
     visible(el.cancelRenewal, renewing && useSaved);
-    visible(el.renew, lastStatus.connected && !active && !renewing);
+    visible(el.renew, ready && lastStatus.connected && !active && !renewing);
     visible(el.forgetCreds, saved.saved && !active);
-    visible(el.saveCredsRow, saved.enabled);
-    if (!saved.enabled) { el.saveCredentials.checked = false; }
     el.banner.classList.toggle("saved", Boolean(signIn && useSaved));
     el.savedPush.textContent = saved.username ? "Sign in as " + saved.username : "Use saved password";
     if (!savedDuoModeTouched && saved.duoMode) { el.savedDuoMode.value = saved.duoMode; }
@@ -1184,22 +1102,23 @@ ${ALERTS_STATE_SCRIPT}
 
   function renderStatus(status) {
     var attempt = status.attempt || {};
-    var push = status.webPush || {};
     var state = portalState(status);
     var hasBrowser = isSafeHttpUrl(status.browserUrl);
     if (state.manual && !hasBrowser) {
       state.detail = "Ask the gateway administrator for the remote browser link.";
     }
+    var changed = lastStatus && (status.connected !== lastStatus.connected || status.signIn !== lastStatus.signIn ||
+      Boolean(attempt.active) !== Boolean(lastStatus.attempt?.active));
     if ((attempt.active && !lastStatus?.attempt?.active) || (lastStatus && status.connected !== lastStatus.connected)) {
       resetForm();
       showMessage(el.actionMessage, "", "");
       showMessage(el.savedMessage, "", "");
     }
     lastStatus = status;
-    vapidPublicKey = push.enabled && push.publicKey ? push.publicKey : null;
-    renderAlerts();
     renderBanner(state);
     renderForms();
+    // A finished attempt can save or forget the password.
+    if (changed && !attempt.active) { refreshDevice(); }
     showMessage(el.attemptError, !attempt.active && attempt.error
       ? (status.connected ? "Sign-in failed. " : "") + attempt.error : "", "error");
 
@@ -1220,10 +1139,18 @@ ${ALERTS_STATE_SCRIPT}
     visible(el.fallbackOpen, hasBrowser);
     visible(el.recordingNote, attempt.recording);
     visible(el.browserLink, hasBrowser && !state.manual);
-    visible(el.fallbackSwitch, attempt.active && attempt.tier === 2 && hasBrowser && attempt.stage !== "connecting_tunnel");
+    if (hasBrowser) { el.duoBrowser.href = status.browserUrl; }
+    var canSwitch = attempt.active && attempt.tier === 2 && hasBrowser && attempt.stage !== "connecting_tunnel";
+    visible(el.duoBrowserCard, state.duo && canSwitch);
+    visible(el.fallbackSwitch, canSwitch && !state.duo);
+    visible(el.cancelAttempt, attempt.active && attempt.stage !== "connecting_tunnel");
     visible(el.reconnect, !attempt.active);
-    visible(el.more, !state.manual && (!attempt.active || hasBrowser || vapidPublicKey || status.playbook?.exists));
-    renderPlaybook(status.playbook || {});
+    renderMore();
+  }
+
+  function renderMore() {
+    visible(el.more, lastStatus.attempt?.stage !== "connecting_tunnel" || !lastStatus.attempt.active);
+    renderPlaybook(device?.playbook || {});
   }
 
   function appendField(item, label, value) {
@@ -1321,18 +1248,14 @@ ${ALERTS_STATE_SCRIPT}
 
   el.alertsToggle.addEventListener("click", function () {
     if (alertsBusy) { return; }
-    var publicKey = vapidPublicKey;
-    if (!publicKey) {
-      showMessage(el.alertsMessage, "Push key not ready yet.", "error");
-      return;
-    }
+    var publicKey = device.publicKey;
     alertsBusy = true;
     el.alertsToggle.disabled = true;
     showMessage(el.alertsMessage, "", "");
-    if (currentPushSub) {
-      var endpoint = currentPushSub.endpoint;
-      currentPushSub.unsubscribe().then(function () {
-        return postJson("/api/push/unsubscribe", { endpoint: endpoint });
+    if (currentPushSub && device.alerts) {
+      postJson("/reauth/unsubscribe", {}).then(function (result) {
+        if (!result.httpOk) { throw new Error(result.body.error); }
+        return currentPushSub.unsubscribe();
       }).then(function () {
         showMessage(el.alertsMessage, "Browser alerts disabled.", "ok");
       }).catch(function () {
@@ -1348,20 +1271,21 @@ ${ALERTS_STATE_SCRIPT}
     }).then(function () {
       return navigator.serviceWorker.ready;
     }).then(function (reg) {
-      return reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(publicKey)
+      // The browser refuses a new key while it holds a subscription for an old one.
+      return reg.pushManager.getSubscription().then(function (old) {
+        return old ? old.unsubscribe() : null;
+      }).then(function () {
+        return reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey)
+        });
       });
     }).then(function (sub) {
-      return postJson("/api/push/subscribe", { subscription: sub.toJSON() }).then(function (result) {
+      return postJson("/reauth/subscribe", { subscription: sub.toJSON() }).then(function (result) {
         if (!(result.httpOk && result.body && result.body.ok)) {
           throw new Error((result.body && result.body.error) || "Subscription failed.");
         }
-        unsavedEndpoint = null;
       }).catch(function (err) {
-        // The gateway did not save it, so the page must not show alerts as on,
-        // even if the browser then fails to remove it.
-        unsavedEndpoint = sub.endpoint;
         return sub.unsubscribe().catch(function () {}).then(function () { throw err; });
       });
     }).then(function () {
@@ -1378,13 +1302,14 @@ ${ALERTS_STATE_SCRIPT}
     var mode = el.savedDuoMode.value;
     setBusy(true);
     showMessage(el.savedMessage, "", "");
-    postJson("/api/login", { useSaved: true, duoMode: mode })
+    postJson("/reauth/login", { useSaved: true, duoMode: mode })
       .then(function (result) {
         if (result.httpOk && result.body && result.body.ok) {
           el.more.open = false;
         } else {
           var error = (result.body && result.body.error) || ("Request failed with status " + result.status + ".");
           showMessage(el.savedMessage, error, "error");
+          return refreshDevice();
         }
       })
       .catch(function () {
@@ -1396,21 +1321,18 @@ ${ALERTS_STATE_SCRIPT}
   });
 
   el.forgetCreds.addEventListener("click", function () {
-    if (!window.confirm("Remove the saved password for everyone who uses this gateway?")) { return; }
+    if (!window.confirm("Remove the saved password and alerts from this device?")) { return; }
     showMessage(el.savedMessage, "", "");
-    postJson("/api/credentials/forget", {})
+    postJson("/reauth/forget", {})
       .then(function (result) {
-        if (result.httpOk && result.body && result.body.ok) {
-          showMessage(el.savedMessage, "Saved password removed.", "ok");
-        } else {
-          var error = (result.body && result.body.error) || ("status " + result.status);
-          showMessage(el.savedMessage, "Could not remove the saved password: " + error, "error");
-        }
+        if (!result.httpOk) { throw new Error(result.body.error); }
+        showMessage(el.savedMessage, "This device is forgotten.", "ok");
+        return currentPushSub ? currentPushSub.unsubscribe().catch(function () {}) : null;
       })
-      .catch(function () {
-        showMessage(el.savedMessage, "Could not reach the gateway.", "error");
+      .catch(function (err) {
+        showMessage(el.savedMessage, "Could not forget this device: " + err.message, "error");
       })
-      .then(refresh);
+      .then(syncPushState);
   });
 
   el.form.addEventListener("submit", function (event) {
@@ -1422,14 +1344,14 @@ ${ALERTS_STATE_SCRIPT}
     var body = {
       username: el.username.value.trim(),
       password: el.password.value,
-      saveCredentials: el.saveCredentials.checked,
+      save: el.saveCredentials.checked,
       duoMode: el.duoMode.value
     };
 
     showPassword(false);
     setBusy(true);
     showMessage(el.formMessage, "", "");
-    postJson("/api/login", body)
+    postJson("/reauth/login", body)
       .then(function (result) {
         el.password.value = "";
         if (result.httpOk && result.body && result.body.ok) {
@@ -1473,10 +1395,41 @@ ${ALERTS_STATE_SCRIPT}
     runAction("/api/fallback", "Switch failed", "");
   });
 
+  // The remote browser already shows the Duo page, and this keeps it open longer.
+  el.duoBrowser.addEventListener("click", function () {
+    runAction("/api/fallback", "Switch failed", "");
+  });
+
+  el.cancelAttempt.addEventListener("click", function () {
+    runAction("/api/cancel", "Cancel failed", "");
+  });
+
   el.resetPlaybook.addEventListener("click", function () {
     if (!window.confirm("Delete the recorded sign-in steps?")) { return; }
-    runAction("/api/playbook/reset", "Could not delete recorded steps", "Recorded steps deleted.");
+    runAction("/reauth/playbook/reset", "Could not delete recorded steps", "Recorded steps deleted.").then(refreshDevice);
   });
+
+  // A tapped alert sends its token here when the background request failed.
+  function startFromAlert(token) {
+    if (typeof token !== "string" || !/^[\\w-]{20,64}$/.test(token)) { return; }
+    postJson("/reauth/start", { token: token }).then(function (result) {
+      if (!result.httpOk) { showMessage(el.actionMessage, result.body.error, "error"); }
+    }).catch(function () {
+      showMessage(el.actionMessage, "Could not reach the gateway.", "error");
+    }).then(refresh);
+  }
+
+  function readAlertLink() {
+    var match = /^#start=(.+)$/.exec(window.location.hash);
+    if (!match) { return; }
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    startFromAlert(match[1]);
+  }
+
+  window.addEventListener("hashchange", readAlertLink);
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", function (event) { startFromAlert(event.data?.start); });
+  }
 
   function copyWithTextarea(text) {
     var area = document.createElement("textarea");
@@ -1508,6 +1461,7 @@ ${ALERTS_STATE_SCRIPT}
     }
   });
 
+  readAlertLink();
   syncPushState();
   refresh();
 })();
