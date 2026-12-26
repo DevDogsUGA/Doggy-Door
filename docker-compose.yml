@@ -1,7 +1,8 @@
 # AnyConnect VPN -> Tailscale subnet router, with mobile autofill login UI
 # and tiered fallback (non-SAML -> automated Chrome -> remote desktop + recorder).
 #   vpn       owns the network namespace; runs src/watchdog.ts, web UI on :8080, and openconnect
-#   tailscale shares it; advertises VPN routes and serves :443 (login UI) and :8443 (remote browser)
+#   signin    shares it; runs src/signin.ts on 127.0.0.1:8082, holds the device keys and signs in
+#   tailscale shares it; advertises VPN routes and serves :443 (login UI, /reauth) and :8443 (remote browser)
 #   browser   shares it; Chromium with CDP on 127.0.0.1:9222 and Selkies remote desktop on :3000
 services:
   vpn:
@@ -15,12 +16,34 @@ services:
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv6.conf.all.forwarding=1
+    # The socket belongs to group 2100. This group opens it without DAC_OVERRIDE.
+    group_add: ["2100"]
     env_file: .env
     volumes:
       - ./src:/app/src:ro
       - ./package.json:/app/package.json:ro
-      - ./data:/data
-      - cred-key:/run/secrets
+      - signin-socket:/run/doggy-door
+    restart: unless-stopped
+
+  signin:
+    build: .
+    image: uga-vpn:local
+    container_name: uga-signin
+    network_mode: service:vpn
+    depends_on: [vpn]
+    init: true
+    command: ["node", "/app/src/signin.ts"]
+    user: "2100:2100"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    env_file: .env
+    volumes:
+      - ./src:/app/src:ro
+      - ./package.json:/app/package.json:ro
+      # No other container may mount this volume. It holds the device keys.
+      - signin-state:/state
+      - signin-socket:/run/doggy-door
     restart: unless-stopped
 
   tailscale:
@@ -54,7 +77,7 @@ services:
       PUID: "1000"
       PGID: "1000"
       TZ: ${TZ:-America/New_York}
-      # DevTools stays on 127.0.0.1 inside the shared namespace (watchdog only).
+      # DevTools stays on 127.0.0.1 inside the shared namespace (signin only).
       CHROME_CLI: "--remote-debugging-port=9222 --remote-allow-origins=* --user-data-dir=/config/uga-profile"
     volumes:
       - browser-config:/config
@@ -63,4 +86,5 @@ services:
 volumes:
   ts-state:
   browser-config:
-  cred-key:
+  signin-state:
+  signin-socket:
