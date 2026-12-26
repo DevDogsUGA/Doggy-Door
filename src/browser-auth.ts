@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import type {
   AuthProgressUpdate,
   Playbook,
@@ -239,19 +239,37 @@ function openSocket(factory: CdpSocketFactory, url: string): Promise<CdpSocket> 
 
 const VALUE_REFS: readonly string[] = ["$EMAIL", "$MYID", "$USERNAME", "$PASSWORD"];
 
-export async function loadPlaybook(playbookPath: string): Promise<Playbook | null> {
+/** Where one Tailscale login keeps its recorded steps. */
+export interface PlaybookFile {
+  owner: string;
+  path: string;
+}
+
+/**
+ * The steps of one person never replay with the password of another. Without a
+ * login there is no file, so nothing is recorded or replayed.
+ */
+export function playbookFileOf(dir: string, owner: string | null): PlaybookFile | null {
+  if (owner === null) return null;
+  // A login can contain a slash or dots, so only its hash becomes a file name.
+  return { owner, path: join(dir, `${createHash("sha256").update(owner, "utf8").digest("hex")}.json`) };
+}
+
+export async function loadPlaybook(file: PlaybookFile | null): Promise<Playbook | null> {
+  if (file === null) return null;
   let text: string;
   try {
-    text = await readFile(playbookPath, "utf8");
+    text = await readFile(file.path, "utf8");
   } catch {
     return null;
   }
-  return parsePlaybook(parseJson(text));
+  const raw = parseJson(text);
+  return isRecord(raw) && raw.owner === file.owner ? parsePlaybook(raw) : null;
 }
 
-export async function getPlaybookSummary(playbookPath: string): Promise<PlaybookSummary> {
-  const exists = await pathExists(playbookPath);
-  const playbook = await loadPlaybook(playbookPath);
+export async function getPlaybookSummary(file: PlaybookFile | null): Promise<PlaybookSummary> {
+  const exists = file !== null && (await pathExists(file.path));
+  const playbook = await loadPlaybook(file);
   return {
     exists,
     stepCount: playbook?.steps.length ?? 0,
@@ -260,23 +278,23 @@ export async function getPlaybookSummary(playbookPath: string): Promise<Playbook
   };
 }
 
-export async function savePlaybook(playbookPath: string, playbook: Playbook): Promise<void> {
-  await mkdir(dirname(playbookPath), { recursive: true });
-  const tempPath = `${playbookPath}.${randomUUID()}.tmp`;
+export async function savePlaybook(file: PlaybookFile, playbook: Playbook): Promise<void> {
+  await mkdir(dirname(file.path), { recursive: true, mode: 0o700 });
+  const tempPath = `${file.path}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tempPath, `${JSON.stringify(playbook, null, 2)}\n`, {
+    await writeFile(tempPath, `${JSON.stringify({ owner: file.owner, ...playbook }, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });
-    await rename(tempPath, playbookPath);
+    await rename(tempPath, file.path);
   } catch (err) {
     await rm(tempPath, { force: true });
     throw err;
   }
 }
 
-export async function resetPlaybook(playbookPath: string): Promise<void> {
-  await rm(playbookPath, { force: true });
+export async function resetPlaybook(file: PlaybookFile | null): Promise<void> {
+  if (file !== null) await rm(file.path, { force: true });
 }
 
 function parsePlaybook(raw: unknown): Playbook | null {
@@ -484,7 +502,8 @@ export interface RunSamlAuthOptions {
   password: string;
   userDomain?: string;
   cdpUrl?: string;
-  playbookPath: string;
+  /** The recorded steps of the person who signs in. Null records and replays nothing. */
+  playbook: PlaybookFile | null;
   onUpdate: (update: AuthProgressUpdate) => void;
   /**
    * Nobody is watching. The attempt sends the password once, never retries, and
@@ -511,7 +530,7 @@ export interface RunSamlAuthResult {
 
 interface Settings {
   cdpUrl: string;
-  playbookPath: string;
+  playbook: PlaybookFile | null;
   onUpdate: (update: AuthProgressUpdate) => void;
   automatic: boolean;
   onPasswordRejected: () => void;
@@ -587,7 +606,7 @@ function resolveSettings(options: RunSamlAuthOptions): Settings {
   const myid = options.username.split("@")[0] ?? options.username;
   return {
     cdpUrl: options.cdpUrl ?? DEFAULT_CDP_URL,
-    playbookPath: options.playbookPath,
+    playbook: options.playbook,
     onUpdate: options.onUpdate,
     automatic: options.automatic === true,
     onPasswordRejected: options.onPasswordRejected ?? (() => undefined),
@@ -646,9 +665,9 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
     const token = await runTier3(ctx);
     const steps = sanitizeRecordedEvents(ctx.recorded, settings.credentials);
     let recordedSteps = 0;
-    if (steps.length > 0) {
+    if (steps.length > 0 && settings.playbook !== null) {
       try {
-        await savePlaybook(settings.playbookPath, {
+        await savePlaybook(settings.playbook, {
           version: 1,
           updatedAt: new Date().toISOString(),
           steps,
@@ -668,7 +687,7 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
 
 async function runTier2(ctx: AttemptContext): Promise<string | null> {
   const { settings, session } = ctx;
-  const playbook = await loadPlaybook(settings.playbookPath);
+  const playbook = await loadPlaybook(settings.playbook);
   const steps = playbook?.steps ?? [];
   const done = new Set<string>();
   let page = "";
@@ -820,17 +839,18 @@ function passwordRejected(sent: SentPassword, page: string, snap: PageSnapshot):
 
 async function runTier3(ctx: AttemptContext): Promise<string> {
   const { settings, session } = ctx;
-  ctx.recording = true;
+  ctx.recording = settings.playbook !== null;
   await ctx.cdp.call("Target.activateTarget", { targetId: ctx.targetId });
-  await ctx.cdp.call("Runtime.addBinding", { name: RECORD_BINDING }, ctx.sid);
-  await ctx.cdp.call("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER_SCRIPT }, ctx.sid);
-  await evaluate(ctx, RECORDER_SCRIPT);
+  if (ctx.recording) {
+    await ctx.cdp.call("Runtime.addBinding", { name: RECORD_BINDING }, ctx.sid);
+    await ctx.cdp.call("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER_SCRIPT }, ctx.sid);
+    await evaluate(ctx, RECORDER_SCRIPT);
+  }
   report(ctx, {
     tier: 3,
     stage: "tier3_fallback",
-    recording: true,
-    message:
-      "Complete sign-in in the remote browser. Your steps will be learned for future logins.",
+    recording: ctx.recording,
+    message: "Complete sign-in in the remote browser.",
   });
 
   const deadline = Date.now() + settings.tier3WaitMs;

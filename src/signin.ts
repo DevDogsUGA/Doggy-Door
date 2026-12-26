@@ -32,7 +32,7 @@ export function loadSignInConfig(env: NodeJS.ProcessEnv = process.env): SignInPr
     vpnUserDomain: textEnv(env, "VPN_USER_DOMAIN", "uga.edu"),
     allowedCidrs: parseRouteList(textEnv(env, "VPN_ROUTES", "128.192.0.0/16")),
     cdpUrl: textEnv(env, "CDP_URL", "http://127.0.0.1:9222"),
-    playbookPath: join(stateDir, "saml_playbook.json"),
+    playbookDir: join(stateDir, "playbooks"),
     host: textEnv(env, "SIGNIN_HOST", "127.0.0.1"),
     port: intEnv(env, "SIGNIN_PORT", 8082),
     socketPath: textEnv(env, "SIGNIN_SOCKET", DEFAULT_SIGNIN_SOCKET),
@@ -87,7 +87,7 @@ export async function startSignIn(
     devices,
     portalOrigin: config.portalOrigin,
     publicKey: vapid.publicKey,
-    playbookPath: config.playbookPath,
+    playbookDir: config.playbookDir,
     log,
   });
   const port = await listen(web, config.port, config.host);

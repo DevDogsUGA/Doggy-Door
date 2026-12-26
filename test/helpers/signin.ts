@@ -20,6 +20,7 @@ export const USERNAME = "tester";
 export const SESSION_TOKEN = "SESSION@1@TOKEN";
 export const PHONE = "100.64.0.10";
 export const HOST = "elc.uga.edu";
+export const OWNER = "casey@github";
 
 export function makeSubscriber() {
   const ecdh = createECDH("prime256v1");
@@ -71,6 +72,8 @@ interface Answer {
 /** A browser on one tailnet device, with a cookie jar and push keys. */
 export class FakeDevice {
   cookie: string | null = null;
+  /** The login that Serve adds. Null for a tagged device. */
+  owner: string | null = OWNER;
   readonly subscriber = makeSubscriber();
   readonly endpoint: string;
   readonly peerIp: string;
@@ -86,6 +89,7 @@ export class FakeDevice {
   async raw(path: string, init: RequestInit): Promise<Response> {
     const headers = new Headers(init.headers);
     headers.set("X-Forwarded-For", this.peerIp);
+    if (this.owner !== null) headers.set("Tailscale-User-Login", this.owner);
     if (this.cookie !== null) headers.set("Cookie", this.cookie);
     return fetch(`http://127.0.0.1:${this.#world.process.port}${path}`, { ...init, headers });
   }
