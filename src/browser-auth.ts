@@ -41,6 +41,9 @@ const DEFAULT_DUO_WAIT_MS = 120_000;
 const DEFAULT_TIER3_WAIT_MS = 15 * 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const DEVTOOLS_OPEN_TIMEOUT_MS = 10_000;
+/** Longer than a slow page needs, because opening an address waits for the first answer of its server. */
+const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const CLOSE_TAB_TIMEOUT_MS = 2_000;
 const MAX_VALIDATION_RETRIES = 2;
 const MAX_RECORDED_EVENTS = 1_000;
 const RECORD_BINDING = "__ugaRecord";
@@ -84,6 +87,7 @@ export interface CdpConnectOptions {
 
 interface PendingCall {
   method: string;
+  timer: NodeJS.Timeout;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 }
@@ -94,9 +98,11 @@ export class CdpClient implements CdpTransport {
   private readonly listeners = new Map<string, CdpEventHandler[]>();
   private nextId = 1;
   private closed = false;
+  private readonly callTimeoutMs: number;
 
-  constructor(socket: CdpSocket) {
+  constructor(socket: CdpSocket, callTimeoutMs = DEFAULT_CALL_TIMEOUT_MS) {
     this.socket = socket;
+    this.callTimeoutMs = callTimeoutMs;
     socket.onMessage((data) => this.handleMessage(data));
     socket.onClose(() => this.handleClosed());
   }
@@ -104,7 +110,7 @@ export class CdpClient implements CdpTransport {
   static async connect(cdpUrl: string, options: CdpConnectOptions = {}): Promise<CdpClient> {
     const fetchFn = options.fetchFn ?? fetch;
     const createSocket = options.createSocket ?? defaultSocketFactory;
-    const deadline = Date.now() + (options.waitMs ?? DEFAULT_CDP_WAIT_MS);
+    const deadline = performance.now() + (options.waitMs ?? DEFAULT_CDP_WAIT_MS);
     const wsUrl = await discoverWebSocketUrl(cdpUrl, fetchFn, deadline);
     return new CdpClient(await openSocket(createSocket, wsUrl));
   }
@@ -122,10 +128,15 @@ export class CdpClient implements CdpTransport {
     const message: Record<string, unknown> = { id, method, params };
     if (sessionId !== undefined) message.sessionId = sessionId;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { method, resolve: (value) => resolve(value as T), reject });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new BrowserAuthError(`The browser did not answer ${method} in time.`));
+      }, this.callTimeoutMs);
+      this.pending.set(id, { method, timer, resolve: (value) => resolve(value as T), reject });
       try {
         this.socket.send(JSON.stringify(message));
       } catch (err) {
+        clearTimeout(timer);
         this.pending.delete(id);
         reject(toError(err));
       }
@@ -148,6 +159,7 @@ export class CdpClient implements CdpTransport {
     if (typeof parsed.id === "number") {
       const entry = this.pending.get(parsed.id);
       if (!entry) return;
+      clearTimeout(entry.timer);
       this.pending.delete(parsed.id);
       if (isRecord(parsed.error)) {
         const detail = String(parsed.error.message ?? "unknown error");
@@ -172,6 +184,7 @@ export class CdpClient implements CdpTransport {
   private handleClosed(): void {
     this.closed = true;
     for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
       entry.reject(new BrowserAuthError("The DevTools connection closed."));
     }
     this.pending.clear();
@@ -212,7 +225,7 @@ async function discoverWebSocketUrl(
     } catch (err) {
       lastError = toError(err).message;
     }
-    if (Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       throw new BrowserAuthError(`Browser DevTools not reachable at ${cdpUrl} (${lastError}).`);
     }
     await delay(500);
@@ -589,7 +602,7 @@ export async function runSamlAuth(options: RunSamlAuthOptions): Promise<RunSamlA
   let retries = 0;
   for (;;) {
     throwIfCancelled(settings.cancelSignal);
-    const session = await options.startSession();
+    const session = await untilCancelled(options.startSession(), settings.cancelSignal);
     try {
       return await runAttempt(session, settings);
     } catch (err) {
@@ -634,9 +647,19 @@ function resolveSettings(options: RunSamlAuthOptions): Settings {
 }
 
 async function runAttempt(session: SamlLoginSession, settings: Settings): Promise<RunSamlAuthResult> {
-  const cdp = await settings.createCdp(settings.cdpUrl);
+  const connecting = settings.createCdp(settings.cdpUrl);
+  const cdp = await untilCancelled(connecting, settings.cancelSignal).catch((err: unknown) => {
+    // A connection that arrives after the cancellation has no other owner.
+    void connecting.then((late) => late.close(), () => undefined);
+    throw err;
+  });
+  let opening: Promise<{ targetId: string }> | null = null;
   const ctx: AttemptContext = {
-    cdp,
+    cdp: {
+      call: (method, params, sessionId) => untilCancelled(cdp.call(method, params, sessionId), settings.cancelSignal),
+      onEvent: (method, handler) => cdp.onEvent(method, handler),
+      close: () => cdp.close(),
+    },
     settings,
     session,
     serverHost: hostOf(session.server),
@@ -656,21 +679,19 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
       const { context } = params;
       if (sessionId === ctx.sid && isRecord(context)) ctx.origins.set(context.id, context.origin);
     });
-    const created = await cdp.call<{ targetId: string }>("Target.createTarget", {
-      url: "about:blank",
-    });
-    ctx.targetId = created.targetId;
-    const attached = await cdp.call<{ sessionId: string }>("Target.attachToTarget", {
+    opening = cdp.call<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
+    ctx.targetId = (await untilCancelled(opening, settings.cancelSignal)).targetId;
+    const attached = await ctx.cdp.call<{ sessionId: string }>("Target.attachToTarget", {
       targetId: ctx.targetId,
       flatten: true,
     });
     ctx.sid = attached.sessionId;
-    await cdp.call("Page.enable", {}, ctx.sid);
-    await cdp.call("Runtime.enable", {}, ctx.sid);
+    await ctx.cdp.call("Page.enable", {}, ctx.sid);
+    await ctx.cdp.call("Runtime.enable", {}, ctx.sid);
     for (const name of [session.tokenCookie, session.errorCookie]) {
-      await cdp.call("Network.deleteCookies", { name, url: session.finalUrl }, ctx.sid);
+      await ctx.cdp.call("Network.deleteCookies", { name, url: session.finalUrl }, ctx.sid);
     }
-    await cdp.call("Page.navigate", { url: session.loginUrl }, ctx.sid);
+    await ctx.cdp.call("Page.navigate", { url: session.loginUrl }, ctx.sid);
     report(ctx, { tier: 2, stage: "tier2_init", message: "Opening the SSO sign-in page." });
 
     const tier2Token = await runTier2(ctx);
@@ -697,7 +718,7 @@ async function runAttempt(session: SamlLoginSession, settings: Settings): Promis
     report(ctx, { tier: 3, stage: "connecting_tunnel", message: "SSO sign-in complete. Connecting tunnel." });
     return { token, session, usedTier: 3, recordedSteps };
   } finally {
-    await closeTab(ctx);
+    if (opening !== null) await closeTab(cdp, opening);
     cdp.close();
   }
 }
@@ -708,7 +729,7 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
   const steps = (playbook?.steps ?? []).filter((step) => isSignInPage(step.urlMatch, settings.hosts));
   const done = new Set<string>();
   let page = "";
-  let lastProgress = Date.now();
+  let lastProgress = performance.now();
   let duoSince: number | null = null;
   // Tells a rejected password from every other failure. See passwordRejected below.
   let sent: SentPassword | null = null;
@@ -729,7 +750,7 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
     if (pageKey !== page) {
       page = pageKey;
       done.clear();
-      lastProgress = Date.now();
+      lastProgress = performance.now();
     }
 
     const snap = parseSnapshot(await evaluate(ctx, callPage(SNAPSHOT_FN, {
@@ -769,7 +790,7 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
     if (pendingStep !== undefined && (mayEnterPassword || !isPassword) && (await applyPlaybookStep(ctx, pendingStep))) {
       if (isPassword) sent = sentPassword(pageKey, snap);
       done.add(String(pendingIndex));
-      lastProgress = Date.now();
+      lastProgress = performance.now();
       report(ctx, {
         tier: 2,
         stage: "tier2_playbook",
@@ -781,7 +802,7 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
     if (snap.hasTrust && !done.has("trust")) {
       if (await clickElement(ctx, [TRUST_SELECTOR], null, TRUST_PATTERN)) {
         done.add("trust");
-        lastProgress = Date.now();
+        lastProgress = performance.now();
         report(ctx, { tier: 2, stage: "tier2_automated", message: "Confirming this browser as trusted." });
         continue;
       }
@@ -791,7 +812,7 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
       const submitEmail = snap.hasPassword ? null : SUBMIT_PATTERN;
       if (await fillElement(ctx, [EMAIL_SELECTOR], settings.credentials.email, submitEmail)) {
         done.add("email");
-        lastProgress = Date.now();
+        lastProgress = performance.now();
         report(ctx, { tier: 2, stage: "tier2_automated", message: "Entering your username." });
         continue;
       }
@@ -801,7 +822,7 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
       if (await fillElement(ctx, [PASSWORD_SELECTOR], settings.credentials.password, SUBMIT_PATTERN)) {
         sent = sentPassword(pageKey, snap);
         done.add("password");
-        lastProgress = Date.now();
+        lastProgress = performance.now();
         report(ctx, { tier: 2, stage: "tier2_automated", message: "Entering your password." });
         continue;
       }
@@ -809,7 +830,7 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
 
     const duo = detectDuo(snap);
     if (duo !== null) {
-      const now = Date.now();
+      const now = performance.now();
       if (duoSince === null) duoSince = now;
       if (now - duoSince > settings.duoWaitMs) {
         if (settings.automatic) throw new BrowserAuthError("The Duo request was not approved in time.");
@@ -830,7 +851,7 @@ async function runTier2(ctx: AttemptContext): Promise<string | null> {
     }
     duoSince = null;
 
-    if (Date.now() - lastProgress > settings.tier2StallMs) {
+    if (performance.now() - lastProgress > settings.tier2StallMs) {
       if (settings.automatic) throw new BrowserAuthError("The sign-in page stopped responding.");
       return null;
     }
@@ -876,10 +897,10 @@ async function runTier3(ctx: AttemptContext): Promise<string> {
     message: "Complete sign-in in the remote browser.",
   });
 
-  const deadline = Date.now() + settings.tier3WaitMs;
+  const deadline = performance.now() + settings.tier3WaitMs;
   for (;;) {
     throwIfCancelled(settings.cancelSignal);
-    if (Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       throw new BrowserAuthError("The remote browser sign-in timed out before the token cookie appeared.");
     }
     await sleep(settings.pollIntervalMs, settings.cancelSignal);
@@ -945,8 +966,7 @@ async function fillElement(
   value: string,
   submitPattern: string | null,
 ): Promise<boolean> {
-  const result = await evaluate(ctx, callPage(FILL_FN, { hosts: ctx.settings.hosts, selectors, value, submitPattern }));
-  return isOk(result);
+  return (await evaluate(ctx, callPage(FILL_FN, { hosts: ctx.settings.hosts, selectors, value, submitPattern }))) === true;
 }
 
 async function clickElement(
@@ -955,8 +975,7 @@ async function clickElement(
   text: string | null,
   pattern: string | null,
 ): Promise<boolean> {
-  const result = await evaluate(ctx, callPage(CLICK_FN, { hosts: ctx.settings.hosts, selectors, text, pattern }));
-  return isOk(result);
+  return (await evaluate(ctx, callPage(CLICK_FN, { hosts: ctx.settings.hosts, selectors, text, pattern }))) === true;
 }
 
 function detectDuo(snap: PageSnapshot): { code: string | null } | null {
@@ -1008,18 +1027,29 @@ async function currentUrl(ctx: AttemptContext): Promise<string> {
   return typeof url === "string" ? url : "";
 }
 
+// Never set awaitPromise. A page can define Object.prototype.then, and then Chromium
+// waits for that function even when a script returns a plain object.
 async function evaluate(ctx: AttemptContext, expression: string): Promise<unknown> {
   const reply = await ctx.cdp.call<{ result?: { value?: unknown } }>(
     "Runtime.evaluate",
-    { expression, returnByValue: true, awaitPromise: true },
+    { expression, returnByValue: true },
     ctx.sid,
   );
   return reply.result?.value;
 }
 
-async function closeTab(ctx: AttemptContext): Promise<void> {
-  if (ctx.targetId === "") return;
-  await ctx.cdp.call("Target.closeTarget", { targetId: ctx.targetId }).catch(() => undefined);
+/** Also closes a tab that was still opening when the attempt was cancelled. */
+function closeTab(cdp: CdpTransport, opening: Promise<{ targetId: string }>): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, CLOSE_TAB_TIMEOUT_MS);
+    void opening
+      .then(({ targetId }) => cdp.call("Target.closeTarget", { targetId }))
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+  });
 }
 
 function report(ctx: AttemptContext, update: AuthProgressUpdate): void {
@@ -1031,10 +1061,6 @@ function report(ctx: AttemptContext, update: AuthProgressUpdate): void {
 
 function callPage(fn: string, args: Record<string, unknown>): string {
   return `(${fn})(${JSON.stringify(args)})`;
-}
-
-function isOk(result: unknown): boolean {
-  return isRecord(result) && result.ok === true;
 }
 
 function pageHost(url: string): string {
@@ -1059,6 +1085,16 @@ function hostOf(server: string): string {
 
 function throwIfCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new BrowserAuthError("The sign-in was cancelled.");
+}
+
+/** Stops waiting when the attempt is cancelled. The work itself may go on. */
+function untilCancelled<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => reject(new BrowserAuthError("The sign-in was cancelled."));
+    if (signal?.aborted) onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void work.then(resolve, reject).finally(() => signal?.removeEventListener("abort", onAbort));
+  });
 }
 
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -1136,33 +1172,34 @@ const SNAPSHOT_FN = `/*uga:snapshot*/ (a) => {${PAGE_HELPERS}
   };
 }`;
 
-const FILL_FN = `/*uga:fill*/ async (a) => {${IN_PAGE_SIGN_IN_CHECK}
-  if (!onSignInPage()) return { ok: false };
+const FILL_FN = `/*uga:fill*/ (a) => {${IN_PAGE_SIGN_IN_CHECK}
+  if (!onSignInPage()) return false;
 ${PAGE_HELPERS}
   const el = firstVisible(a.selectors);
-  if (!el) return { ok: false };
+  if (!el) return false;
   const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   Object.getOwnPropertyDescriptor(proto, "value").set.call(el, a.value);
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
-  if (a.submitPattern === null) return { ok: true, clicked: false };
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  const submit = firstVisible(['button[type="submit"]', 'input[type="submit"]']) || byPattern(a.submitPattern);
-  if (submit) submit.click();
-  return { ok: true, clicked: submit !== null };
+  if (a.submitPattern === null) return true;
+  setTimeout(() => {
+    const submit = firstVisible(['button[type="submit"]', 'input[type="submit"]']) || byPattern(a.submitPattern);
+    if (submit) submit.click();
+  }, 250);
+  return true;
 }`;
 
 const CLICK_FN = `/*uga:click*/ (a) => {${IN_PAGE_SIGN_IN_CHECK}
-  if (!onSignInPage()) return { ok: false };
+  if (!onSignInPage()) return false;
 ${PAGE_HELPERS}
   let el = firstVisible(a.selectors);
   if (!el && a.text !== null) {
     el = Array.from(document.querySelectorAll(CLICKABLE)).find((c) => visible(c) && labelOf(c) === a.text) || null;
   }
   if (!el && a.pattern !== null) el = byPattern(a.pattern);
-  if (!el) return { ok: false };
+  if (!el) return false;
   el.click();
-  return { ok: true };
+  return true;
 }`;
 
 const RECORDER_SCRIPT = `/*uga:recorder*/ (() => {
