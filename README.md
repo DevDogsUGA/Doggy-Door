@@ -27,7 +27,7 @@ A saved password also belongs to the login that saved it. When the device change
 
 The automation enters a username or a password only on an `https` page whose host is in `SIGN_IN_HOSTS`. An entry matches itself and its subdomains, on any port. Recorded steps on other sites are neither saved nor replayed. When another site asks for a sign-in, an automatic attempt stops and names the site. A manual attempt moves to the remote browser, and the log names the site. The stopped attempt counts as an ignored Duo request, so a missing site pauses automatic sign-in after two attempts.
 
-**The default, `uga.edu,duosecurity.com`, is not confirmed.** Nothing in this repository records the real sign-in addresses. The list has no Microsoft host, so add one if UGA sends you to a Microsoft sign-in page. Confirm the list before you rely on automatic sign-in. If you have recorded steps from an earlier version, this command prints only their hosts:
+**The default, `uga.edu,duosecurity.com`, is not confirmed.** Nothing in this repository records the real sign-in addresses. The list has no Microsoft host, so add one if UGA sends you to a Microsoft sign-in page. Confirm the list before you rely on automatic sign-in. If you have recorded steps from an earlier version, this command prints only their hosts. The file exists only if someone recorded steps:
 
 ```bash
 sudo grep -o '"urlMatch": "https\?://[^/"]*' data/saml_playbook.json | sort -u
@@ -48,19 +48,24 @@ Each device remembers its last method. Automatic sign-in always starts with Tier
 
 When you check "Save my password on this device", `signin` creates a random AES-256-GCM key for that device. It encrypts the password and sends the result back as a cookie. The gateway keeps only the key, and the device keeps only the encrypted copy. The key becomes valid when UGA accepts the password. The cookie is `HttpOnly`, `Secure`, `SameSite=Strict` and limited to `/reauth`, so no script on the portal page can read it.
 
-"Forget this device" under More deletes the key, the cookie and the alert subscription. A copy of the cookie is useless after that. When UGA rejects a saved password, `signin` forgets that password and the portal asks for the current one. To reset every device, run:
+"Forget this device" under More deletes the key, the cookie and the alert subscription. A copy of the cookie is useless after that. When UGA rejects a saved password, `signin` forgets that password and the portal asks for the current one. The gateway keeps at most 32 devices. When it is full, it deletes the oldest one of the Tailscale login that has the most devices.
+
+To reset every device, stop `signin`, delete its file and start it again. A running `signin` would write the file again from memory. `rm` runs in a temporary container that has the same volume:
 
 ```bash
-sudo docker exec uga-signin rm /state/devices.json
-sudo docker restart uga-signin
+sudo docker compose stop signin
+sudo docker compose run --rm --no-deps signin rm -f /state/devices.json
+sudo docker compose start signin
 ```
+
+`signin` keeps its push key in `/state/vapid.json`. When that file is damaged, `signin` stops with an error that names the file. Restore the file, or delete it with the same three commands to get a new key. With a new key, every device must turn on alerts again.
 
 ### Automatic sign-in
 
 A device with a saved password and alerts turned on signs in without a tap:
 
 1. The device opens a blocked site. `vpn` tells `signin` its Tailscale address and the hostname.
-2. `signin` sends a push with a one-time token. The service worker shows an alert and posts the token to `/reauth/start`. The browser adds the cookie.
+2. `signin` sends a push with a one-time token. The service worker shows an alert and posts the token to `/reauth/start`. The browser adds the cookie. A device that another Tailscale login registered at the same address gets a plain alert without a token.
 3. `signin` decrypts the password and signs in. When Duo shows a code, a second push arrives and the service worker fetches the code from `/reauth/code`. The push itself never contains the code.
 4. Enter the code in Duo Mobile, only if you opened the named site at the named time.
 
@@ -97,11 +102,11 @@ While the VPN tunnel is down and `CAPTIVE_PORTAL_ENABLED=true`, `vpn` installs d
 
 Earlier versions kept one password for everyone in `data/credentials.enc` and its key in the `cred-key` volume. They also kept everyone's recorded sign-in steps in `data/saml_playbook.json`. The new version does not read, move or delete these files. It also creates a new push key. **Every user must save the password and turn on alerts again, once per device.**
 
-1. Start the new version with `sudo docker compose up -d --build` and sign in.
-2. Print the hosts of the old recorded steps with the command under [Known sign-in sites](#known-sign-in-sites), and check `SIGN_IN_HOSTS`. Each person records new steps in the remote browser when the automation needs them.
-3. Delete the old password, the old alert subscriptions, the old recorded steps and the volume with the old password key and push key. This cannot be undone.
+1. Check `SIGN_IN_HOSTS` in `.env` before the first start. The command under [Known sign-in sites](#known-sign-in-sites) prints the hosts of the old recorded steps. `data/saml_playbook.json` does not exist if nobody recorded steps. In that case, read the hosts from the address bar during a sign-in.
+2. Start the new version with `sudo docker compose up -d --build` and sign in. Each person records new steps in the remote browser when the automation needs them.
+3. Delete the old password, the old alert subscriptions, the old recorded steps and the volume with the old password key and push key. This cannot be undone. Some of these files may not exist.
    ```bash
-   sudo rm data/credentials.enc data/push_subscriptions.json data/saml_playbook.json
+   sudo rm -f data/credentials.enc data/push_subscriptions.json data/saml_playbook.json
    sudo docker volume ls --filter name=cred-key
    sudo docker volume rm <the name from the line above>
    ```
