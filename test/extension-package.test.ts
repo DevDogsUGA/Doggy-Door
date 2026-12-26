@@ -70,6 +70,16 @@ describe("extension package", () => {
   });
 });
 
+describe("store texts", () => {
+  it("has notes for reviewers that stay short with a real address", () => {
+    const notes = [...source("store/listing.md").matchAll(/^> ?(.*)$/gm)].map((match) => match[1]).join("\n");
+    assert.match(notes, /TEST_PORTAL/);
+    assert.ok(notes.length <= 450, String(notes.length));
+    const filled = notes.replaceAll("TEST_PORTAL", "https://".padEnd(40, "x"));
+    assert.ok(filled.length <= 500, String(filled.length));
+  });
+});
+
 describe("extension manifest", () => {
   const manifest = readManifest();
 
@@ -129,6 +139,20 @@ describe("extension manifest", () => {
       assert.deepEqual(tags.map((tag) => tag.trim()), ['<script src="options.js">'], name);
       assert.doesNotMatch(source(name), /<(iframe|object|embed|link|base)\b|\son\w+=|@import|url\(/i, name);
     }
+  });
+
+  it("sends no cookies with a request", () => {
+    let calls = 0;
+    for (const name of SCRIPTS) {
+      const code = source(name);
+      for (const { index } of code.matchAll(/\bfetch\s*\(/g)) {
+        calls++;
+        // Each call ends at the first ");", because none of them has a call as its last argument.
+        assert.match(code.slice(index, code.indexOf(");", index)), /\bcredentials: "omit"/, name);
+      }
+      assert.doesNotMatch(code, /XMLHttpRequest|sendBeacon|WebSocket|EventSource/, name);
+    }
+    assert.equal(calls, 2);
   });
 
   it("has PNG icons in the sizes it declares", () => {

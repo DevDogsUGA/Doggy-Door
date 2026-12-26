@@ -32,13 +32,11 @@ Source code: https://github.com/DevDogsUGA/Doggy-Door
 
 ## Notes for reviewers
 
-Replace `TEST_PORTAL` with the address of the public test portal. `extension/README.md` explains how to make it.
+Paste this text into each store form and replace `TEST_PORTAL` there with the address of the public test portal. Do not change this file. `extension/README.md` explains how to make the portal.
 
-> A real Doggy Door portal is reachable only inside a private network. TEST_PORTAL is a public page that answers like a portal with a tunnel that is down.
->
-> 1. Click the extension's toolbar button. The settings page opens.
-> 2. Enter TEST_PORTAL as the portal URL, keep the domain uga.edu, and click "Save and Grant Portal Permission". Allow the request for access to that one site.
-> 3. Open https://doggy-door-test.uga.edu/page?a=1. This host does not exist, so the page fails.
-> 4. The tab goes to TEST_PORTAL with the failed address in the parameter "next".
->
-> No account is needed. The package holds the source files without minification or a build step.
+> Real Doggy Door portals are in private networks. This public page answers like one with its tunnel down: TEST_PORTAL
+> 1. Click the toolbar button.
+> 2. Enter that address as the portal URL, keep uga.edu, save, and allow access.
+> 3. Open https://doggy-door-test.uga.edu/page?a=1. It fails, because the host does not exist.
+> 4. The tab goes to the portal with the failed address in "next".
+> No account is needed. The scripts are the unminified source.

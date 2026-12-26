@@ -32,6 +32,7 @@ async function isVpnDisconnected(portalOrigin) {
   try {
     const res = await fetch(portalOrigin + "/api/status", {
       cache: "no-store",
+      credentials: "omit",
       headers: { Accept: "application/json" },
       signal: controller.signal,
     });

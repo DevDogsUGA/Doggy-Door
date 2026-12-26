@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Doggy Door Captive Redirect",
   "version": "0.1.0",
-  "description": "Redirects failed HTTPS campus navigations directly to your Doggy Door VPN portal when the tunnel is disconnected.",
+  "description": "Redirects failed HTTP and HTTPS campus pages directly to your Doggy Door VPN portal when the tunnel is disconnected.",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
