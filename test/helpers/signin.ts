@@ -45,8 +45,8 @@ export function decryptPush(encrypted: Buffer, subscriber: ReturnType<typeof mak
   return plain.subarray(0, -1);
 }
 
-export async function waitFor<T>(read: () => T | Promise<T>, label: string): Promise<NonNullable<T>> {
-  const deadline = Date.now() + 3_000;
+export async function waitFor<T>(read: () => T | Promise<T>, label: string, ms = 3_000): Promise<NonNullable<T>> {
+  const deadline = Date.now() + ms;
   for (;;) {
     const value = await read();
     if (value) return value as NonNullable<T>;

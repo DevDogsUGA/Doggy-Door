@@ -6,12 +6,14 @@
   "Web": {
     "${TS_CERT_DOMAIN}:443": {
       "Handlers": {
-        "/": { "Proxy": "http://127.0.0.1:8080" }
+        "/": { "Proxy": "http://127.0.0.1:8080" },
+        "/reauth": { "Proxy": "http://127.0.0.1:8082/reauth" }
       }
     },
     "${TS_CERT_DOMAIN}:8443": {
       "Handlers": {
-        "/": { "Proxy": "http://127.0.0.1:3000" }
+        "/": { "Proxy": "http://127.0.0.1:3000" },
+        "/reauth": { "Text": "Not found" }
       }
     }
   },
