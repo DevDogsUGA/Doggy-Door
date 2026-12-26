@@ -27,7 +27,7 @@ Doggy Door shares one UGA VPN session with a tailnet. Four containers share the 
 ## Rules that must stay true
 
 1. The process in `vpn` never holds a password, a device cookie or a device key. It does hold the VPN session token.
-   It can still reach the browser's DevTools port, so taking over `vpn` exposes a password while a sign-in runs.
+   It shares a network with `signin` and the browser's DevTools port. Taking over `vpn` therefore exposes the saved password of each device that opens the portal afterwards.
 2. No socket reply contains a password, a cookie or a key.
 3. Only `signin` mounts `/state`. It runs as user 2100 without capabilities.
 4. The socket has mode 0660 and group 2100. `vpn` is in that group, so it needs no `DAC_OVERRIDE`.
