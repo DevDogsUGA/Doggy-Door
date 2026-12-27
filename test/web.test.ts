@@ -164,6 +164,30 @@ describe("portal status", () => {
     check(status, "Password rejected");
   });
 
+  it("gives each busy state its own motion, and none to a state that is over", () => {
+    const status = makeStatus();
+    const motion = (): unknown => runInNewContext(`${PORTAL_STATE_SCRIPT}; portalState(status).motion`, { status });
+    assert.equal(motion(), undefined, "connected");
+    status.connected = false;
+    assert.equal(motion(), undefined, "disconnected");
+    status.attempt.error = "Timed out";
+    assert.equal(motion(), undefined, "failed");
+    status.attempt.active = true;
+    for (const [stage, expected] of [
+      ["tier1_password", "work"],
+      ["tier2_automated", "work"],
+      ["tier2_duo_wait", "away"],
+      ["tier3_fallback", "away"],
+      ["connecting_tunnel", "close"],
+    ] as const) {
+      status.attempt.stage = stage;
+      assert.equal(motion(), expected, stage);
+    }
+    status.attempt.stage = "tier2_duo_wait";
+    status.attempt.duoCode = "0482";
+    assert.equal(motion(), "code");
+  });
+
   it("says when nobody can sign in", () => {
     const status = makeStatus();
     status.signIn = "offline";
@@ -176,6 +200,19 @@ describe("portal status", () => {
 });
 
 describe("page script", () => {
+  it("moves nothing for a person who prefers reduced motion", async () => {
+    const handle = await startWebServer({ controller: createMockController().controller, port: 0 });
+    try {
+      const html = await (await fetch(`http://127.0.0.1:${handle.port}`)).text();
+      const css = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? "";
+      const [start, inside, end] = css.split(/(@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\})/);
+      assert.match(inside ?? "", /animation: work/);
+      assert.doesNotMatch(`${start}${end}`, /\b(animation|transition)\b/);
+    } finally {
+      await handle.close();
+    }
+  });
+
   it("uses Doggy Door in the portal, installed app and notifications by default", async () => {
     const handle = await startWebServer({ controller: createMockController().controller, port: 0 });
     try {
