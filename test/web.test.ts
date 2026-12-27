@@ -183,6 +183,9 @@ describe("portal status", () => {
       status.attempt.stage = stage;
       assert.equal(motion(), expected, stage);
     }
+    status.attempt.stage = "tier1_password";
+    status.attempt.pushSentAt = 1;
+    assert.equal(motion(), "away", "a direct Duo request");
     status.attempt.stage = "tier2_duo_wait";
     status.attempt.duoCode = "0482";
     assert.equal(motion(), "code");
@@ -204,10 +207,10 @@ describe("page script", () => {
     const handle = await startWebServer({ controller: createMockController().controller, port: 0 });
     try {
       const html = await (await fetch(`http://127.0.0.1:${handle.port}`)).text();
-      const css = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? "";
-      const [start, inside, end] = css.split(/(@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\})/);
+      const [start, inside, end] = html.split(/(@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\})/);
       assert.match(inside ?? "", /animation: work/);
-      assert.doesNotMatch(`${start}${end}`, /\b(animation|transition)\b/);
+      // The whole page, because the markup and the script could also set a style.
+      assert.doesNotMatch(`${start}${end}`, /animat|transition/i);
     } finally {
       await handle.close();
     }

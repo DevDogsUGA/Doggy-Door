@@ -674,7 +674,7 @@ header { padding-bottom: 10px; font-weight: 700; }
   [data-motion="work"] .left i { animation: work 2.4s ease-in-out infinite; }
   [data-motion="away"] .token i { animation: away 3.6s cubic-bezier(.65, 0, .25, 1) infinite; }
   [data-motion="close"] .panel i { animation: close 1.8s ease-in-out infinite; }
-  [data-motion="code"] .panel { transition: none; }
+  .mark[data-motion="code"], [data-motion="code"] * { transition: none; }
   .bad .panel { transition: transform .22s ease-out; }
   .bad .cross { animation: stop .24s ease-out; }
 }
