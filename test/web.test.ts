@@ -164,6 +164,33 @@ describe("portal status", () => {
     check(status, "Password rejected");
   });
 
+  it("gives each busy state its own motion, and none to a state that is over", () => {
+    const status = makeStatus();
+    const motion = (): unknown => runInNewContext(`${PORTAL_STATE_SCRIPT}; portalState(status).motion`, { status });
+    assert.equal(motion(), undefined, "connected");
+    status.connected = false;
+    assert.equal(motion(), undefined, "disconnected");
+    status.attempt.error = "Timed out";
+    assert.equal(motion(), undefined, "failed");
+    status.attempt.active = true;
+    for (const [stage, expected] of [
+      ["tier1_password", "work"],
+      ["tier2_automated", "work"],
+      ["tier2_duo_wait", "away"],
+      ["tier3_fallback", "away"],
+      ["connecting_tunnel", "close"],
+    ] as const) {
+      status.attempt.stage = stage;
+      assert.equal(motion(), expected, stage);
+    }
+    status.attempt.stage = "tier1_password";
+    status.attempt.pushSentAt = 1;
+    assert.equal(motion(), "away", "a direct Duo request");
+    status.attempt.stage = "tier2_duo_wait";
+    status.attempt.duoCode = "0482";
+    assert.equal(motion(), "code");
+  });
+
   it("says when nobody can sign in", () => {
     const status = makeStatus();
     status.signIn = "offline";
@@ -176,6 +203,19 @@ describe("portal status", () => {
 });
 
 describe("page script", () => {
+  it("moves nothing for a person who prefers reduced motion", async () => {
+    const handle = await startWebServer({ controller: createMockController().controller, port: 0 });
+    try {
+      const html = await (await fetch(`http://127.0.0.1:${handle.port}`)).text();
+      const [start, inside, end] = html.split(/(@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\})/);
+      assert.match(inside ?? "", /animation: work/);
+      // The whole page, because the markup and the script could also set a style.
+      assert.doesNotMatch(`${start}${end}`, /animat|transition/i);
+    } finally {
+      await handle.close();
+    }
+  });
+
   it("uses Doggy Door in the portal, installed app and notifications by default", async () => {
     const handle = await startWebServer({ controller: createMockController().controller, port: 0 });
     try {

@@ -374,6 +374,13 @@ ${PAGE_CSS}
 <main>
 <header>${safeTitle}</header>
 <section id="banner" class="banner" role="status" aria-atomic="true">
+<div id="mark" class="mark" aria-hidden="true">
+<i class="panel left"><i></i></i>
+<i class="panel right"><i></i></i>
+<i class="token cut"><i></i></i>
+<i class="token"><i></i></i>
+<i class="cross"></i>
+</div>
 <div>
 <h1 id="banner-title">Checking VPN status</h1>
 <p id="duo-code" class="code"></p>
@@ -507,15 +514,18 @@ export const ALERTS_STATE_SCRIPT = `
   }
 `;
 
+// kind sets the color and the shape of the square. motion says what a busy square does:
+// work: the gateway is signing in. away: the person has to act somewhere else.
+// code: it stands still next to the Duo code. close: the tunnel is about to open.
 export const PORTAL_STATE_SCRIPT = `
   function portalState(status) {
     var attempt = status.attempt || {};
     if (attempt.active) {
       if (attempt.stage === "connecting_tunnel") {
-        return { kind: "busy", title: "Connecting to VPN" };
+        return { kind: "busy", motion: "close", title: "Connecting to VPN" };
       }
       if (attempt.stage === "tier3_fallback") {
-        return { kind: "busy", title: "Finish signing in", manual: true };
+        return { kind: "busy", motion: "away", title: "Finish signing in", manual: true };
       }
       if (attempt.stage === "tier2_duo_wait" || (attempt.stage === "tier1_password" && attempt.pushSentAt)) {
         var code = attempt.stage === "tier2_duo_wait" && typeof attempt.duoCode === "string"
@@ -523,12 +533,13 @@ export const PORTAL_STATE_SCRIPT = `
           ? attempt.duoCode : null;
         return {
           kind: "busy",
+          motion: code ? "code" : "away",
           title: code ? "Enter in Duo Mobile" : "Check Duo Mobile",
           duo: true,
           code: code
         };
       }
-      return { kind: "busy", title: "Signing in" };
+      return { kind: "busy", motion: "work", title: "Signing in" };
     }
     if (status.connected) {
       var remaining = Math.floor(status.expiry - Date.now() / 1000);
@@ -621,20 +632,61 @@ header { padding-bottom: 10px; font-weight: 700; }
   border-top: 3px solid;
   padding: 20px 0 24px;
 }
-.banner::before {
-  content: "";
-  box-sizing: border-box;
+/* The square is a door frame. Two panels slide inside it, and a small square passes the edge of the left one. */
+.mark {
   width: var(--size);
   height: var(--size);
   flex: none;
   border: calc(var(--size) * .136) solid;
+  position: relative;
+  overflow: hidden;
 }
-.ok::before { color: var(--ok); background: currentColor; }
-.busy::before { color: var(--wait); background: linear-gradient(90deg, currentColor 50%, transparent 50%); }
-.bad::before {
-  color: var(--bad);
-  background: linear-gradient(45deg, transparent 43%, currentColor 43% 57%, transparent 57%),
-    linear-gradient(-45deg, transparent 43%, currentColor 43% 57%, transparent 57%);
+.mark i { position: absolute; inset: 0; }
+.panel i, .token i, .cross { background: currentColor; }
+.left { transform: translateX(-100%); }
+.right { transform: translateX(100%); }
+.token, .cross { opacity: 0; }
+.token { clip-path: inset(0 0 0 50%); }
+.token.cut { clip-path: inset(0 50% 0 0); }
+.mark .token i { inset: 38% 14% 38% 62%; }
+.mark .cut i { background: var(--paper); }
+/* One pixel more on each side closes the seam between the cross and the frame. */
+.mark .cross { inset: -1px; }
+.cross {
+  clip-path: polygon(0 0, 14% 0, 50% 36%, 86% 0, 100% 0, 100% 14%, 64% 50%, 100% 86%, 100% 100%, 86% 100%, 50% 64%, 14% 100%, 0 100%, 0 86%, 36% 50%, 0 14%);
+}
+.busy .mark { color: var(--wait); }
+.busy .left { transform: translateX(-50%); }
+[data-motion="work"] .left i::before { content: ""; position: absolute; inset: 0 9% 0 83%; background: var(--paper); }
+[data-motion="away"] .token { opacity: 1; }
+[data-motion="close"] .left { transform: translateX(-58%); }
+[data-motion="close"] .right { transform: translateX(58%); }
+.ok .mark { color: var(--ok); }
+/* The panels overlap a little, so no line shows between them. */
+.ok .left { transform: translateX(-49%); }
+.ok .right { transform: translateX(49%); }
+.bad .mark { color: var(--bad); }
+.bad .cross { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .mark { transition: color .26s ease-out; }
+  .panel { transition: transform .44s cubic-bezier(.4, 0, .2, 1); }
+  .token, .cross { transition: opacity .18s ease-out; }
+  [data-motion="work"] .left i { animation: work 2.4s ease-in-out infinite; }
+  [data-motion="away"] .token i { animation: away 3.6s cubic-bezier(.65, 0, .25, 1) infinite; }
+  [data-motion="close"] .panel i { animation: close 1.8s ease-in-out infinite; }
+  .mark[data-motion="code"], [data-motion="code"] * { transition: none; }
+  .bad .panel { transition: transform .22s ease-out; }
+  .bad .cross { animation: stop .24s ease-out; }
+}
+.right { --step: -5%; }
+@keyframes work { 25% { transform: translateX(15%); } 75% { transform: translateX(-15%); } }
+@keyframes away { 0%, 12%, 100% { transform: translateX(-200%); } 42%, 76% { transform: none; } }
+@keyframes close { 55% { transform: translateX(var(--step, 5%)); } }
+@keyframes stop { from { transform: scaleX(.62); } }
+/* High contrast mode would remove the backgrounds, and with them the shapes. */
+@media (forced-colors: active) {
+  .banner .mark { --paper: Canvas; color: CanvasText; }
+  .mark, .mark * { forced-color-adjust: none; }
 }
 h1 { font-size: clamp(34px, 10.8vw, 42px); line-height: 1.04; letter-spacing: -.025em; text-wrap: balance; }
 h2 { font-size: 21px; margin-bottom: 6px; }
@@ -741,7 +793,7 @@ footer { padding-top: 14px; font-size: 15px; }
   }
   h1 { font-size: clamp(56px, 7.6vw, 72px); }
   #banner-detail { font-size: 26px; }
-  .with-code::before { display: none; }
+  .with-code .mark { display: none; }
   .with-code h1 { font-size: 32px; }
   .inset, .options, #return-card, .msg { padding-left: calc(var(--key) + 8px); }
   .options .msg { padding-left: 0; }
@@ -768,6 +820,7 @@ ${PORTAL_STATE_SCRIPT}
     more: byId("more"),
     playbook: byId("playbook"),
     banner: byId("banner"),
+    mark: byId("mark"),
     bannerTitle: byId("banner-title"),
     bannerDetail: byId("banner-detail"),
     returnCard: byId("return-card"),
@@ -1022,6 +1075,8 @@ ${ALERTS_STATE_SCRIPT}
 
   function renderBanner(state) {
     el.banner.className = "banner " + state.kind + (state.code ? " with-code" : "");
+    // Each poll comes through here. The same value again does not restart the motion.
+    el.mark.dataset.motion = state.motion || "";
     // Polls with unchanged text should not repeat a screen reader announcement.
     // The word joiner keeps "sign-in" on one line.
     var title = state.title.replace(/-/g, "-\\u2060");
